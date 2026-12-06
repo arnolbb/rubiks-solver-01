@@ -2186,7 +2186,7 @@ function main(): void {
   const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
   initTables();
   const ids = readdirSync(I).sort();
-  const TOTAL_BUDGET = 95_000_000;
+  const TOTAL_BUDGET = 65_000_000;
   let remainingBudget = TOTAL_BUDGET;
 
   for (let idx = 0; idx < ids.length; idx++) {
