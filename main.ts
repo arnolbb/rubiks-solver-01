@@ -1561,6 +1561,26 @@ export function solveCube6Axis(origCube: Cube, nodeBudget: number): { moves: num
   const stUbtodf = new Int32Array(64);
   const stDltodb = new Int32Array(64);
 
+  // Hoisted typed-array locals for V8 hot-loop optimization
+  const fMove = T.flip;
+  const tMove = T.twist;
+  const sMove = T.sliceMove;
+  const fsToSym = T.flipSliceToSym;
+  const twConj = T.twistConj;
+  const exP1 = T.exactP1;
+  const slFlip = T.sliceFlip;
+  const slTwist = T.sliceTwist;
+  const twToSym = T.twistToSym;
+  const flConj = T.flipConj;
+  const tfPrun = T.twistFlipPrun;
+  const cpMove18 = T.cpermMove18;
+  const epMove10 = T.epermMove10;
+  const mpMove10 = T.mpermMove10;
+  const frMove = T.FRtoBR;
+  const urulMove = T.URtoUL;
+  const ubdfMove = T.UBtoDF;
+  const dldbMove = T.DLtoDB;
+
   let bestMoves: number[] = [];
   let bestLen = 23;
   let totalSpent = 0;
@@ -1573,7 +1593,8 @@ export function solveCube6Axis(origCube: Cube, nodeBudget: number): { moves: num
     stUrtoul[0] = fc.urtoul;
     stUbtodf[0] = fc.ubtodf;
     stDltodb[0] = fc.dltodb;
-    let valid1 = 0;
+    let validC = 0;
+    let validE = 0;
     let spent = 0;
     let hitBudget = false;
     let found = false;
@@ -1605,9 +1626,9 @@ export function solveCube6Axis(origCube: Cube, nodeBudget: number): { moves: num
           phase2(
             depth + 1,
             togo - 1,
-            T.cpermMove18[cperm * 18 + m],
-            T.epermMove10[eperm * 10 + m2],
-            T.mpermMove10[mperm * 10 + m2],
+            cpMove18[cperm * 18 + m],
+            epMove10[eperm * 10 + m2],
+            mpMove10[mperm * 10 + m2],
             PARITY_MOVE[parity][m],
             (m / 3) | 0
           )
@@ -1620,32 +1641,42 @@ export function solveCube6Axis(origCube: Cube, nodeBudget: number): { moves: num
     }
 
     function startPhase2(depth1: number): void {
-      for (let i = valid1; i < depth1; i++) {
+      const d2Limit = bestLen - 1 - depth1;
+      if (d2Limit < 0) return;
+
+      for (let i = validC; i < depth1; i++) {
         const m = path[i];
-        stCperm[i + 1] = T.cpermMove18[stCperm[i] * 18 + m];
-        stFrtobr[i + 1] = T.FRtoBR[stFrtobr[i] * 18 + m];
+        stCperm[i + 1] = cpMove18[stCperm[i] * 18 + m];
+        stFrtobr[i + 1] = frMove[stFrtobr[i] * 18 + m];
         stParity[i + 1] = PARITY_MOVE[stParity[i]][m];
-        stUrtoul[i + 1] = T.URtoUL[stUrtoul[i] * 18 + m];
-        stUbtodf[i + 1] = T.UBtoDF[stUbtodf[i] * 18 + m];
-        stDltodb[i + 1] = T.DLtoDB[stDltodb[i] * 18 + m];
       }
-      valid1 = depth1;
+      validC = depth1;
 
       const cperm = stCperm[depth1];
       const mperm = stFrtobr[depth1] % 24;
       const parity = stParity[depth1];
+      const maxD2Allowed = depth1 > 0 ? d2Limit + 1 : d2Limit;
+
+      // Stage A prune: corner+middle pruning before touching edge coordinates
+      const cs = T.cpermToSym[cperm];
+      if (T.mcpermPrun[(cs >> 4) * 24 + T.mpermConj[mperm * 16 + (cs & 15)]] > maxD2Allowed) return;
+
+      for (let i = validE; i < depth1; i++) {
+        const m = path[i];
+        stUrtoul[i + 1] = urulMove[stUrtoul[i] * 18 + m];
+        stUbtodf[i + 1] = ubdfMove[stUbtodf[i] * 18 + m];
+        stDltodb[i + 1] = dldbMove[stDltodb[i] * 18 + m];
+      }
+      validE = depth1;
+
       const urtodf = T.merge[stUrtoul[depth1] * 336 + stUbtodf[depth1]];
       const eperm = T.mergeEPerm[(urtodf << 1) | T.dlToDbBit[stDltodb[depth1]]];
-      const d2Limit = bestLen - 1 - depth1;
-      if (d2Limit < 0) return;
-
       const d2min = dist2(cperm, eperm, mperm, parity);
-      if (d2min > d2Limit) return;
+      if (d2min > maxD2Allowed) return;
 
-      // Fast O(1) check for G1 distance <= G1_DEPTH (7)
       const gd = g1LookupDist(cperm, eperm, mperm);
       if (gd >= 0) {
-        if (gd <= d2Limit) {
+        if (gd <= d2Limit || (gd === d2Limit + 1 && depth1 > 0)) {
           const suffix = g1Reconstruct(cperm, eperm, mperm);
           const raw = Array.from(path.subarray(0, depth1)).concat(suffix);
           const mapped = simplifyMoves(mapMovesBack(raw, fIdx));
@@ -1658,8 +1689,8 @@ export function solveCube6Axis(origCube: Cube, nodeBudget: number): { moves: num
         return;
       }
 
-      // Not in depth <= 7 table -> true G1 distance is >= 8
-      const d2Start = Math.max(G1_DEPTH + 1, d2min);
+      if (d2min > d2Limit) return;
+      const d2Start = G1_DEPTH + 1 > d2min ? G1_DEPTH + 1 : d2min;
       if (d2Start > d2Limit) return;
 
       const last = depth1 === 0 ? 6 : (path[depth1 - 1] / 3) | 0;
@@ -1684,32 +1715,59 @@ export function solveCube6Axis(origCube: Cube, nodeBudget: number): { moves: num
         hitBudget = true;
         return;
       }
-      if (togo === 0) {
-        if (dist1(flip, twist, slice) === 0 && (depth === 0 || !IN_MOVES2[path[depth - 1]])) {
-          startPhase2(depth);
+      const fsInfo = fsToSym[flip * N_SLICE1 + slice];
+      const p = (fsInfo >> 4) * N_TWIST + twConj[(twist << 4) | (fsInfo & 15)];
+      const pb = exP1[p >> 1];
+      const ex = (p & 1) === 0 ? pb & 0x0f : pb >> 4;
+      if (ex > togo) return;
+
+      if (togo === 1) {
+        const next = NEXT1[last];
+        const fBase = flip * 18;
+        const tBase = twist * 18;
+        const sBase = slice * 18;
+        for (let k = 0; k < next.length; k++) {
+          const m = next[k];
+          if (sMove[sBase + m] === 0 && tMove[tBase + m] === 0 && fMove[fBase + m] === 0 && !IN_MOVES2[m]) {
+            path[depth] = m;
+            startPhase2(depth + 1);
+            if (hitBudget || (stopOnFirst && found)) return;
+          }
         }
         return;
       }
-      if (dist1(flip, twist, slice) > togo) return;
-      if (valid1 > depth) valid1 = depth;
+
+      if (ex === EXACT_P1_UNKNOWN && togo >= EXACT_P1_UNKNOWN) {
+        if (slFlip[N_SLICE1 * flip + slice] > togo) return;
+        if (slTwist[N_SLICE1 * twist + slice] > togo) return;
+        const ts = twToSym[twist];
+        if (tfPrun[((ts >> 4) << 11) | flConj[(flip << 4) | (ts & 15)]] > togo) return;
+      }
+
+      if (validC > depth) validC = depth;
+      if (validE > depth) validE = depth;
       const next = NEXT1[last];
+      const fBase = flip * 18;
+      const tBase = twist * 18;
+      const sBase = slice * 18;
       for (let k = 0; k < next.length; k++) {
         const m = next[k];
         path[depth] = m;
-        phase1(
-          depth + 1,
-          togo - 1,
-          T.flip[flip * 18 + m],
-          T.twist[twist * 18 + m],
-          T.sliceMove[slice * 18 + m],
-          (m / 3) | 0
-        );
-        if (valid1 > depth) valid1 = depth;
+        phase1(depth + 1, togo - 1, fMove[fBase + m], tMove[tBase + m], sMove[sBase + m], (m / 3) | 0);
+        if (validC > depth) validC = depth;
+        if (validE > depth) validE = depth;
         if (hitBudget || (stopOnFirst && found)) return;
       }
     }
 
-    phase1(0, d1, fc.flip, fc.twist, fc.slice, 6);
+    if (d1 === 0) {
+      if (fc.minD1 === 0) {
+        spent = 1;
+        startPhase2(0);
+      }
+    } else {
+      phase1(0, d1, fc.flip, fc.twist, fc.slice, 6);
+    }
     return { spent: Math.min(spent, callBudget), hitBudget, found };
   }
 
@@ -1742,24 +1800,28 @@ export function solveCube6Axis(origCube: Cube, nodeBudget: number): { moves: num
     }
   }
 
-  // Stage 2: Interleaved 6-axis iterative deepening
+  // Stage 2: Interleaved 6-axis iterative deepening with dynamic carry-over per-d1 quota
   const frameDoneAtD1 = new Int8Array(6).fill(-1);
   for (let d1 = 0; d1 < bestLen && totalSpent < nodeBudget; d1++) {
     if (bestLen <= 14) break;
     const remBudget = nodeBudget - totalSpent;
     let depthBudget: number;
     if (d1 <= 8) depthBudget = remBudget;
-    else if (d1 === 9) depthBudget = Math.floor(remBudget * 0.35);
-    else if (d1 === 10) depthBudget = Math.floor(remBudget * 0.65);
+    else if (d1 === 9) depthBudget = Math.floor(remBudget * 0.25);
+    else if (d1 === 10) depthBudget = Math.floor(remBudget * 0.60);
+    else if (d1 === 11) depthBudget = Math.floor(remBudget * 0.85);
     else depthBudget = remBudget;
-    const perFrameCap = Math.max(1, Math.floor(depthBudget / 6));
+
+    let remDepth = Math.min(depthBudget, remBudget);
     for (let f = 0; f < 6 && totalSpent < nodeBudget; f++) {
+      const frameCap = Math.max(1, Math.floor(remDepth / (6 - f)));
       if (d1 < frames[f].minD1 || d1 >= bestLen) continue;
       if (frameDoneAtD1[f] >= d1) continue;
-      const quota = Math.min(perFrameCap, nodeBudget - totalSpent);
+      const quota = Math.min(frameCap, nodeBudget - totalSpent);
       if (quota <= 0) break;
       const r = runFrameSearch(f, d1, quota, false);
       totalSpent += r.spent;
+      remDepth = Math.max(0, remDepth - r.spent);
       if (!r.hitBudget) frameDoneAtD1[f] = d1;
       if (bestLen <= 14) break;
     }
@@ -1775,7 +1837,7 @@ function main(): void {
   const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
   initTables();
   const ids = readdirSync(I).sort();
-  const TOTAL_BUDGET = 40_000_000;
+  const TOTAL_BUDGET = 120_000_000;
   let remainingBudget = TOTAL_BUDGET;
 
   for (let idx = 0; idx < ids.length; idx++) {
