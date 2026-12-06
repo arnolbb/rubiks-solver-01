@@ -1,4 +1,4 @@
-// 6-Axis Deterministic Kociemba Two-Phase Rubik's Cube Solver (Cycle 2: 16-Fold D4h Symmetry + min2phase Pruning)
+// 6-Axis Deterministic Kociemba Two-Phase Rubik's Cube Solver (Cycle 3: D4h Symmetry + Depth-7 G1 Hash Table)
 // Node 22 erasable TypeScript, zero external dependencies, deterministic node-count budgeting (no clock reads).
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -260,7 +260,6 @@ function makeFaceletSym(transform: (x: number, y: number, z: number) => [number,
   return { perm, colorMap, faceMap, det, cMap, eMap, eFlip };
 }
 
-// S_URF3: (x, y, z) -> (y, z, x)
 const SYM_URF_PERM = (() => {
   const key = (a: number, b: number, c: number, d: number, e: number, f: number) => `${a},${b},${c},${d},${e},${f}`;
   const lookup = new Map<string, number>();
@@ -353,7 +352,6 @@ export function simplifyMoves(moves: number[]): number[] {
   return buf;
 }
 
-// 16-Fold D4h Symmetry Group: s = (f2 << 3) | (u4 << 1) | lr2
 export const D4H: FaceletSym[] = (() => {
   const arr: FaceletSym[] = [];
   for (let s = 0; s < 16; s++) {
@@ -383,6 +381,11 @@ export const D4H: FaceletSym[] = (() => {
 export const symMult = new Uint8Array(16 * 16);
 export const symInv = new Uint8Array(16);
 export const moveConj = new Uint8Array(18 * 16);
+export const MOVES2 = [0, 1, 2, 4, 7, 9, 10, 11, 13, 16];
+const M_TO_M2 = new Int8Array(18).fill(-1);
+for (let m2 = 0; m2 < 10; m2++) M_TO_M2[MOVES2[m2]] = m2;
+const moveConj2 = new Uint8Array(10 * 16);
+const invMove2 = new Uint8Array(10);
 
 (() => {
   for (let a = 0; a < 16; a++) {
@@ -414,6 +417,14 @@ export const moveConj = new Uint8Array(18 * 16);
       moveConj[m * 16 + s] = nf * 3 + np;
     }
   }
+  for (let m2 = 0; m2 < 10; m2++) {
+    const m = MOVES2[m2];
+    const invM = ((m / 3) | 0) * 3 + (2 - (m % 3));
+    invMove2[m2] = M_TO_M2[invM];
+    for (let s = 0; s < 16; s++) {
+      moveConj2[m2 * 16 + s] = M_TO_M2[moveConj[m * 16 + s]];
+    }
+  }
 })();
 
 export function conjCubeCubie(src: Cube, s: number, dst = new Cube()): Cube {
@@ -443,16 +454,6 @@ export function conjCubeCubie(src: Cube, s: number, dst = new Cube()): Cube {
   return dst;
 }
 
-export function conjCubeFacelet(src: Cube, s: number): Cube {
-  const sym = D4H[s];
-  const str = src.toFacelets();
-  const out = new Array<string>(54);
-  for (let i = 0; i < 54; i++) out[sym.perm[i]] = sym.colorMap[str[i]];
-  const res = Cube.fromFacelets(out.join(''));
-  if (res === null) throw new Error('conjCubeFacelet failed');
-  return res;
-}
-
 // ---------------------------------------------------------------- Coordinates & Tables
 
 const Cnk = (n: number, k: number): number => {
@@ -470,12 +471,12 @@ const factorial = (n: number): number => {
   for (let i = 2; i <= n; i++) r *= i;
   return r;
 };
-const rotateLeft = (a: number[], l: number, r: number): void => {
+const rotateLeft = (a: number[] | Int8Array, l: number, r: number): void => {
   const t = a[l];
   for (let i = l; i < r; i++) a[i] = a[i + 1];
   a[r] = t;
 };
-const rotateRight = (a: number[], l: number, r: number): void => {
+const rotateRight = (a: number[] | Int8Array, l: number, r: number): void => {
   const t = a[r];
   for (let i = r; i > l; i--) a[i] = a[i - 1];
   a[l] = t;
@@ -486,7 +487,7 @@ function permutationIndex(corners: boolean, start: number, end: number, fromEnd 
   const maxB = factorial(maxOur + 1);
   const maxAll = corners ? 7 : 11;
   const name = corners ? 'cp' : 'ep';
-  const our = new Array<number>(maxOur + 1).fill(0);
+  const our = new Int8Array(maxOur + 1);
   return {
     set(cube: Cube, index: number): Cube {
       for (let i = 0; i <= maxOur; i++) our[i] = i + start;
@@ -564,9 +565,7 @@ function getComb4(perm: number[]): number {
   let idx = 0;
   let r = 4;
   for (let i = 7; i >= 0; i--) {
-    if (perm[i] >= 0 && perm[i] < 4) {
-      idx += Cnk(i, r--);
-    }
+    if (perm[i] >= 0 && perm[i] < 4) idx += Cnk(i, r--);
   }
   return idx;
 }
@@ -655,12 +654,16 @@ const N_UBtoDF = 1320;
 const N_DLtoDB = 132;
 const N_PARITY = 2;
 
+export const G1_DEPTH = 7;
+const G1_HASH_BITS = 18;
+const G1_HASH_SIZE = 1 << G1_HASH_BITS; // 262,144 slots
+const G1_HASH_MASK = G1_HASH_SIZE - 1;
+
 const PARITY_MOVE = [
   Int8Array.from([1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1]),
   Int8Array.from([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]),
 ];
 
-export const MOVES2 = [0, 1, 2, 4, 7, 9, 10, 11, 13, 16];
 const IN_MOVES2 = new Uint8Array(18);
 for (const m of MOVES2) IN_MOVES2[m] = 1;
 
@@ -703,6 +706,7 @@ export interface Tables {
   epermToEComb: Uint8Array;
   twistConj: Uint16Array;
   flipConj: Uint16Array;
+  epermConj: Uint16Array;
   mpermConj: Uint8Array;
   ccombConj: Uint8Array;
   ecombConj: Uint8Array;
@@ -722,6 +726,8 @@ export interface Tables {
   mepermPrun: Uint8Array;
   epermCCombPPrun: Uint8Array;
   cpermECombPPrun: Uint8Array;
+  g1Key1: Uint32Array;
+  g1Val: Uint16Array;
 }
 
 export const T = { ready: false } as Tables;
@@ -744,34 +750,91 @@ function buildMoveTable18U16(corners: boolean, coord: keyof typeof COORD, size: 
   return table;
 }
 
-function buildMoveTable10U16(corners: boolean, coord: keyof typeof COORD, size: number): Uint16Array {
-  const table = new Uint16Array(size * 10);
-  const cube = new Cube();
-  for (let i = 0; i < size; i++) {
-    COORD[coord].set(cube, i);
-    for (let m2 = 0; m2 < 10; m2++) {
-      const c = cube.clone().turn(MOVES2[m2]);
-      table[i * 10 + m2] = COORD[coord].get(c);
+// Fast permutation move table for 8-element permutations (0..7) without Cube allocations
+function buildPerm8MoveTable(isCorner: boolean, nMoves: number, movesList: number[]): Uint16Array {
+  const size = 40320;
+  const table = new Uint16Array(size * nMoves);
+  const perm = new Int8Array(8);
+  const nextPerm = new Int8Array(8);
+  const our = new Int8Array(8);
+  const basicMaps = movesList.map((m) => {
+    const c = new Cube().turn(m);
+    return isCorner ? Int8Array.from(c.cp.slice(0, 8)) : Int8Array.from(c.ep.slice(0, 8));
+  });
+
+  // Precompute factoradic decode/encode directly on 8 elements
+  const FACT = [1, 1, 2, 6, 24, 120, 720, 5040];
+  for (let idx = 0; idx < size; idx++) {
+    let rem = idx;
+    for (let i = 0; i < 8; i++) our[i] = i;
+    for (let j = 1; j < 8; j++) {
+      const k = rem % (j + 1);
+      rem = (rem / (j + 1)) | 0;
+      for (let t = 0; t < k; t++) rotateRight(our, 0, j);
+    }
+    for (let i = 0; i < 8; i++) perm[i] = our[i];
+
+    for (let mi = 0; mi < nMoves; mi++) {
+      const bm = basicMaps[mi];
+      for (let to = 0; to < 8; to++) nextPerm[to] = perm[bm[to]];
+      let b = 0;
+      for (let j = 7; j >= 0; j--) {
+        let k = 0;
+        while (nextPerm[j] !== j) {
+          rotateLeft(nextPerm, 0, j);
+          k++;
+        }
+        b = (j + 1) * b + k;
+      }
+      table[idx * nMoves + mi] = b;
     }
   }
+  void FACT;
   return table;
 }
 
-function buildConjTable(corners: boolean, coord: keyof typeof COORD, size: number, out: Uint16Array | Uint8Array): void {
+function buildPerm8ConjTable(isCorner: boolean, out: Uint16Array): void {
+  const size = 40320;
+  const perm = new Int8Array(8);
+  const nextPerm = new Int8Array(8);
+  const our = new Int8Array(8);
+  const symMaps = D4H.map((sym) => (isCorner ? sym.cMap : sym.eMap));
+
+  for (let idx = 0; idx < size; idx++) {
+    let rem = idx;
+    for (let i = 0; i < 8; i++) our[i] = i;
+    for (let j = 1; j < 8; j++) {
+      const k = rem % (j + 1);
+      rem = (rem / (j + 1)) | 0;
+      for (let t = 0; t < k; t++) rotateRight(our, 0, j);
+    }
+    for (let i = 0; i < 8; i++) perm[i] = our[i];
+
+    for (let s = 0; s < 16; s++) {
+      const mp = symMaps[s];
+      for (let i = 0; i < 8; i++) nextPerm[mp[i]] = mp[perm[i]];
+      let b = 0;
+      for (let j = 7; j >= 0; j--) {
+        let k = 0;
+        while (nextPerm[j] !== j) {
+          rotateLeft(nextPerm, 0, j);
+          k++;
+        }
+        b = (j + 1) * b + k;
+      }
+      out[idx * 16 + s] = b;
+    }
+  }
+}
+
+function buildConjTableSmall(coord: keyof typeof COORD, size: number, out: Uint16Array | Uint8Array): void {
   const cube = new Cube();
   const dst = new Cube();
   for (let i = 0; i < size; i++) {
     COORD[coord].set(cube, i);
-    if (corners) {
-      for (let s = 0; s < 16; s++) {
-        conjCubeCubie(cube, s, dst);
-        out[i * 16 + s] = COORD[coord].get(dst);
-      }
-    } else {
-      for (let s = 0; s < 16; s++) {
-        conjCubeCubie(cube, s, dst);
-        out[i * 16 + s] = COORD[coord].get(dst);
-      }
+    for (let s = 0; s < 16; s++) {
+      conjCubeCubie(cube, s, dst);
+      out[i * 16 + s] = COORD[coord].get(dst);
     }
   }
 }
@@ -795,9 +858,7 @@ function buildSymClasses(
       if (((allowedMask >> s) & 1) === 0) continue;
       const j = conj[i * 16 + s];
       if (j === i) mask |= 1 << s;
-      if (toSym[j] === -1) {
-        toSym[j] = (cls << 4) | symInv[s];
-      }
+      if (toSym[j] === -1) toSym[j] = (cls << 4) | symInv[s];
     }
     selfSym[cls] = mask;
   }
@@ -883,10 +944,181 @@ function bfsSymPruning(
   return table;
 }
 
+// Canonicalize (cperm, eperm, mperm) -> [key1, epermCanon, mpermCanon, symTotal]
+// where symTotal satisfies conj((cp, ep, mp), symTotal) == (symToRaw[cCls], epCanon, mpCanon)
+function g1Canon(cp: number, ep: number, mp: number): [number, number, number, number] {
+  const cs = T.cpermToSym[cp];
+  const cCls = cs >> 4;
+  const cSym = cs & 15;
+  let epC = T.epermConj[ep * 16 + cSym];
+  let mpC = T.mpermConj[mp * 16 + cSym];
+  let symTotal = cSym;
+  const ss = T.cpermSelfSym[cCls];
+  if (ss !== 1) {
+    let bestPair = (epC << 5) | mpC;
+    for (let s = 1; s < 16; s++) {
+      if (((ss >> s) & 1) === 0) continue;
+      const es = T.epermConj[epC * 16 + s];
+      const ms = T.mpermConj[mpC * 16 + s];
+      const pair = (es << 5) | ms;
+      if (pair < bestPair) {
+        bestPair = pair;
+        symTotal = symMult[s * 16 + cSym];
+      }
+    }
+    epC = bestPair >> 5;
+    mpC = bestPair & 31;
+  }
+  return [(cCls << 16) | epC, epC, mpC, symTotal];
+}
+
+function g1HashInsert(key1: number, mp: number, prevM2: number, dist: number): boolean {
+  let h = (Math.imul(key1 ^ (mp << 23), 0x9e3779b1) >>> (32 - G1_HASH_BITS)) & G1_HASH_MASK;
+  const k1 = key1 >>> 0;
+  for (;;) {
+    const existing = T.g1Val[h];
+    if (existing === 0) {
+      T.g1Key1[h] = k1;
+      T.g1Val[h] = (mp << 8) | (prevM2 << 4) | (dist + 1);
+      return true;
+    }
+    if (T.g1Key1[h] === k1 && (existing >> 8) === mp) {
+      return false;
+    }
+    h = (h + 1) & G1_HASH_MASK;
+  }
+}
+
+export function g1Lookup(cp: number, ep: number, mp: number): { dist: number; prevM2: number; symTotal: number } | null {
+  const cs = T.cpermToSym[cp];
+  const cCls = cs >> 4;
+  const cSym = cs & 15;
+  let epC = T.epermConj[ep * 16 + cSym];
+  let mpC = T.mpermConj[mp * 16 + cSym];
+  let symTotal = cSym;
+  const ss = T.cpermSelfSym[cCls];
+  if (ss !== 1) {
+    let bestPair = (epC << 5) | mpC;
+    for (let s = 1; s < 16; s++) {
+      if (((ss >> s) & 1) === 0) continue;
+      const es = T.epermConj[epC * 16 + s];
+      const ms = T.mpermConj[mpC * 16 + s];
+      const pair = (es << 5) | ms;
+      if (pair < bestPair) {
+        bestPair = pair;
+        symTotal = symMult[s * 16 + cSym];
+      }
+    }
+    epC = bestPair >> 5;
+    mpC = bestPair & 31;
+  }
+  const k1 = ((cCls << 16) | epC) >>> 0;
+  let h = (Math.imul(k1 ^ (mpC << 23), 0x9e3779b1) >>> (32 - G1_HASH_BITS)) & G1_HASH_MASK;
+  for (;;) {
+    const val = T.g1Val[h];
+    if (val === 0) return null;
+    if (T.g1Key1[h] === k1 && (val >> 8) === mpC) {
+      return { dist: (val & 15) - 1, prevM2: (val >> 4) & 15, symTotal };
+    }
+    h = (h + 1) & G1_HASH_MASK;
+  }
+}
+
+// Fast inline lookup returning dist (-1 if not found) with zero object allocations
+function g1LookupDist(cp: number, ep: number, mp: number): number {
+  const cs = T.cpermToSym[cp];
+  const cCls = cs >> 4;
+  const cSym = cs & 15;
+  let epC = T.epermConj[ep * 16 + cSym];
+  let mpC = T.mpermConj[mp * 16 + cSym];
+  const ss = T.cpermSelfSym[cCls];
+  if (ss !== 1) {
+    let bestPair = (epC << 5) | mpC;
+    for (let s = 1; s < 16; s++) {
+      if (((ss >> s) & 1) === 0) continue;
+      const pair = (T.epermConj[epC * 16 + s] << 5) | T.mpermConj[mpC * 16 + s];
+      if (pair < bestPair) bestPair = pair;
+    }
+    epC = bestPair >> 5;
+    mpC = bestPair & 31;
+  }
+  const k1 = ((cCls << 16) | epC) >>> 0;
+  let h = (Math.imul(k1 ^ (mpC << 23), 0x9e3779b1) >>> (32 - G1_HASH_BITS)) & G1_HASH_MASK;
+  for (;;) {
+    const val = T.g1Val[h];
+    if (val === 0) return -1;
+    if (T.g1Key1[h] === k1 && (val >> 8) === mpC) return (val & 15) - 1;
+    h = (h + 1) & G1_HASH_MASK;
+  }
+}
+
+export function g1Reconstruct(cp0: number, ep0: number, mp0: number): number[] {
+  const out: number[] = [];
+  let cp = cp0;
+  let ep = ep0;
+  let mp = mp0;
+  for (let step = 0; step < G1_DEPTH; step++) {
+    if (cp === 0 && ep === 0 && mp === 0) break;
+    const hit = g1Lookup(cp, ep, mp);
+    if (hit === null) throw new Error('g1Reconstruct missed state in table');
+    const origM2 = moveConj2[hit.prevM2 * 16 + symInv[hit.symTotal]];
+    const m = MOVES2[origM2];
+    out.push(m);
+    cp = T.cpermMove18[cp * 18 + m];
+    ep = T.epermMove10[ep * 10 + origM2];
+    mp = T.mpermMove10[mp * 10 + origM2];
+  }
+  return out;
+}
+
+function buildG1HashTable(): void {
+  T.g1Key1 = new Uint32Array(G1_HASH_SIZE);
+  T.g1Val = new Uint16Array(G1_HASH_SIZE);
+  const maxQ = 80_000;
+  const qKey1 = new Uint32Array(maxQ);
+  const qMp = new Uint8Array(maxQ);
+  const qDist = new Uint8Array(maxQ);
+  let head = 0, tail = 0;
+
+  g1HashInsert(0, 0, 0, 0);
+  qKey1[tail] = 0;
+  qMp[tail] = 0;
+  qDist[tail] = 0;
+  tail++;
+
+  while (head < tail) {
+    const k1 = qKey1[head];
+    const mp = qMp[head];
+    const d = qDist[head];
+    head++;
+    if (d >= G1_DEPTH) continue;
+
+    const cCls = k1 >>> 16;
+    const ep = k1 & 0xffff;
+    const cpRaw = T.cpermSymToRaw[cCls];
+
+    for (let m2 = 0; m2 < 10; m2++) {
+      const m = MOVES2[m2];
+      const ncp = T.cpermMove18[cpRaw * 18 + m];
+      const nep = T.epermMove10[ep * 10 + m2];
+      const nmp = T.mpermMove10[mp * 10 + m2];
+      const [nk1, , nmpC, symZ] = g1Canon(ncp, nep, nmp);
+      const backM2 = moveConj2[invMove2[m2] * 16 + symZ];
+      if (g1HashInsert(nk1, nmpC, backM2, d + 1)) {
+        if (d + 1 < G1_DEPTH) {
+          qKey1[tail] = nk1;
+          qMp[tail] = nmpC;
+          qDist[tail] = d + 1;
+          tail++;
+        }
+      }
+    }
+  }
+}
+
 export function initTables(): void {
   if (T.ready) return;
 
-  // Phase 1 basic move tables
   T.twist = buildMoveTable18U16(true, 'twist', N_TWIST);
   T.flip = buildMoveTable18U16(false, 'flip', N_FLIP);
   T.FRtoBR = buildMoveTable18U16(false, 'FRtoBR', N_FRtoBR);
@@ -896,7 +1128,6 @@ export function initTables(): void {
     for (let m = 0; m < 18; m++) T.sliceMove[s * 18 + m] = (T.FRtoBR[base + m] / 24) | 0;
   }
 
-  // Edge tracking tables for Phase 1 -> Phase 2 EPerm recovery
   T.URtoUL = buildMoveTable18U16(false, 'URtoUL', N_URtoUL);
   T.UBtoDF = buildMoveTable18U16(false, 'UBtoDF', N_UBtoDF);
   T.DLtoDB = buildMoveTable18U16(false, 'DLtoDB', N_DLtoDB);
@@ -946,17 +1177,13 @@ export function initTables(): void {
     T.mergeEPerm[urtodf * 2 + 1] = COORD.EPerm.get(a);
   }
 
-  // Phase 2 full move tables
-  T.cpermMove18 = buildMoveTable18U16(true, 'CPerm', N_CPERM);
-  T.epermMove10 = buildMoveTable10U16(false, 'EPerm', N_EPERM);
+  T.cpermMove18 = buildPerm8MoveTable(true, 18, Array.from({ length: 18 }, (_, i) => i));
+  T.epermMove10 = buildPerm8MoveTable(false, 10, MOVES2);
   T.mpermMove10 = new Uint8Array(N_SLICE2 * 10);
   for (let i = 0; i < N_SLICE2; i++) {
-    for (let m2 = 0; m2 < 10; m2++) {
-      T.mpermMove10[i * 10 + m2] = T.FRtoBR[i * 18 + MOVES2[m2]];
-    }
+    for (let m2 = 0; m2 < 10; m2++) T.mpermMove10[i * 10 + m2] = T.FRtoBR[i * 18 + MOVES2[m2]];
   }
 
-  // CComb & EComb (70) move & conj tables
   T.ccombMove10 = new Uint8Array(N_COMB * 10);
   T.ecombMove10 = new Uint8Array(N_COMB * 10);
   T.ccombConj = new Uint8Array(N_COMB * 16);
@@ -975,7 +1202,6 @@ export function initTables(): void {
       conjCubeCubie(tmpC, s, tmpD);
       T.ccombConj[i * 16 + s] = getComb4(tmpD.cp);
     }
-
     setComb4(tmpC.ep, i);
     for (let j = 8; j < 12; j++) tmpC.ep[j] = j;
     for (let m2 = 0; m2 < 10; m2++) {
@@ -990,7 +1216,6 @@ export function initTables(): void {
     }
   }
 
-  // CPerm -> CComb & EPerm -> EComb lookup
   T.cpermToCComb = new Uint8Array(N_CPERM);
   T.epermToEComb = new Uint8Array(N_EPERM);
   for (let i = 0; i < N_CPERM; i++) {
@@ -1000,11 +1225,10 @@ export function initTables(): void {
     T.epermToEComb[i] = getComb4(tmpC.ep);
   }
 
-  // Symmetry conjugation & class tables
   T.twistConj = new Uint16Array(N_TWIST * 16);
-  buildConjTable(true, 'twist', N_TWIST, T.twistConj);
+  buildConjTableSmall('twist', N_TWIST, T.twistConj);
   T.flipConj = new Uint16Array(N_FLIP * 16);
-  buildConjTable(false, 'flip', N_FLIP, T.flipConj);
+  buildConjTableSmall('flip', N_FLIP, T.flipConj);
   T.mpermConj = new Uint8Array(N_SLICE2 * 16);
   for (let i = 0; i < N_SLICE2; i++) {
     COORD.FRtoBR.set(tmpC, i);
@@ -1020,22 +1244,22 @@ export function initTables(): void {
   const nTwistCls = buildSymClasses(N_TWIST, T.twistConj, T.twistToSym, T.twistSymToRaw, T.twistSelfSym, 0x3333);
   if (nTwistCls !== N_TWIST_SYM) throw new Error('TwistSym count mismatch: ' + nTwistCls);
 
-  const permConjTmp = new Uint16Array(N_CPERM * 16);
-  buildConjTable(true, 'CPerm', N_CPERM, permConjTmp);
+  const cpermConjTmp = new Uint16Array(N_CPERM * 16);
+  buildPerm8ConjTable(true, cpermConjTmp);
   T.cpermToSym = new Int32Array(N_CPERM);
   T.cpermSymToRaw = new Uint16Array(N_PERM_SYM);
   T.cpermSelfSym = new Uint16Array(N_PERM_SYM);
-  const nCPermCls = buildSymClasses(N_CPERM, permConjTmp, T.cpermToSym, T.cpermSymToRaw, T.cpermSelfSym);
+  const nCPermCls = buildSymClasses(N_CPERM, cpermConjTmp, T.cpermToSym, T.cpermSymToRaw, T.cpermSelfSym);
   if (nCPermCls !== N_PERM_SYM) throw new Error('CPermSym count mismatch: ' + nCPermCls);
 
-  buildConjTable(false, 'EPerm', N_EPERM, permConjTmp);
+  T.epermConj = new Uint16Array(N_EPERM * 16);
+  buildPerm8ConjTable(false, T.epermConj);
   T.epermToSym = new Int32Array(N_EPERM);
   T.epermSymToRaw = new Uint16Array(N_PERM_SYM);
   T.epermSelfSym = new Uint16Array(N_PERM_SYM);
-  const nEPermCls = buildSymClasses(N_EPERM, permConjTmp, T.epermToSym, T.epermSymToRaw, T.epermSelfSym);
+  const nEPermCls = buildSymClasses(N_EPERM, T.epermConj, T.epermToSym, T.epermSymToRaw, T.epermSelfSym);
   if (nEPermCls !== N_PERM_SYM) throw new Error('EPermSym count mismatch: ' + nEPermCls);
 
-  // Phase 1 pruning tables
   T.sliceTwist = bfsPruning18(N_SLICE1 * N_TWIST, (i, m) => {
     const slice = i % N_SLICE1;
     const twist = (i / N_SLICE1) | 0;
@@ -1060,7 +1284,6 @@ export function initTables(): void {
     false
   );
 
-  // Phase 2 min2phase pruning tables
   const cpermMove10 = new Uint16Array(N_CPERM * 10);
   for (let i = 0; i < N_CPERM; i++) {
     const base18 = i * 18;
@@ -1120,7 +1343,7 @@ export function initTables(): void {
     true
   );
 
-  // Fix twistFlipPrun: notice earlier we accidentally overwrote mcpermPrun cleanly, twistFlipPrun already used 18 moves.
+  buildG1HashTable();
   T.ready = true;
 }
 
@@ -1221,13 +1444,24 @@ export function solveCube6Axis(origCube: Cube, nodeBudget: number): { moves: num
     let spent = 0;
     let hitBudget = false;
     let found = false;
+    let leafHitCp = 0, leafHitEp = 0, leafHitMp = 0, leafHitDepth = 0;
 
     function phase2(depth: number, togo: number, cperm: number, eperm: number, mperm: number, parity: number, last: number): boolean {
       if (++spent > callBudget) {
         hitBudget = true;
         return false;
       }
-      if (togo === 0) return cperm === 0 && eperm === 0 && mperm === 0;
+      if (togo === G1_DEPTH) {
+        const gd = g1LookupDist(cperm, eperm, mperm);
+        if (gd >= 0) {
+          leafHitCp = cperm;
+          leafHitEp = eperm;
+          leafHitMp = mperm;
+          leafHitDepth = depth;
+          return true;
+        }
+        return false;
+      }
       if (dist2(cperm, eperm, mperm, parity) > togo) return false;
       const next = NEXT2[last];
       for (let k = 0; k < next.length; k++) {
@@ -1269,14 +1503,37 @@ export function solveCube6Axis(origCube: Cube, nodeBudget: number): { moves: num
       const parity = stParity[depth1];
       const urtodf = T.merge[stUrtoul[depth1] * 336 + stUbtodf[depth1]];
       const eperm = T.mergeEPerm[(urtodf << 1) | T.dlToDbBit[stDltodb[depth1]]];
-      const d2min = dist2(cperm, eperm, mperm, parity);
       const d2Limit = bestLen - 1 - depth1;
+      if (d2Limit < 0) return;
+
+      const d2min = dist2(cperm, eperm, mperm, parity);
       if (d2min > d2Limit) return;
 
+      // Fast O(1) check for G1 distance <= G1_DEPTH (7)
+      const gd = g1LookupDist(cperm, eperm, mperm);
+      if (gd >= 0) {
+        if (gd <= d2Limit) {
+          const suffix = g1Reconstruct(cperm, eperm, mperm);
+          const raw = Array.from(path.subarray(0, depth1)).concat(suffix);
+          const mapped = simplifyMoves(mapMovesBack(raw, fIdx));
+          if (mapped.length < bestLen && origCube.clone().apply(mapped).isSolved()) {
+            bestMoves = mapped;
+            bestLen = mapped.length;
+            found = true;
+          }
+        }
+        return;
+      }
+
+      // Not in depth <= 7 table -> true G1 distance is >= 8
+      const d2Start = Math.max(G1_DEPTH + 1, d2min);
+      if (d2Start > d2Limit) return;
+
       const last = depth1 === 0 ? 6 : (path[depth1 - 1] / 3) | 0;
-      for (let d2 = d2min; d2 <= d2Limit; d2++) {
+      for (let d2 = d2Start; d2 <= d2Limit; d2++) {
         if (phase2(depth1, d2, cperm, eperm, mperm, parity, last)) {
-          const raw = Array.from(path.subarray(0, depth1 + d2));
+          const suffix = g1Reconstruct(leafHitCp, leafHitEp, leafHitMp);
+          const raw = Array.from(path.subarray(0, leafHitDepth)).concat(suffix);
           const mapped = simplifyMoves(mapMovesBack(raw, fIdx));
           if (mapped.length < bestLen && origCube.clone().apply(mapped).isSolved()) {
             bestMoves = mapped;
@@ -1352,21 +1609,16 @@ export function solveCube6Axis(origCube: Cube, nodeBudget: number): { moves: num
     }
   }
 
-  // Stage 2: Interleaved 6-axis iterative deepening with smart depth budget schedule
+  // Stage 2: Interleaved 6-axis iterative deepening
   const frameDoneAtD1 = new Int8Array(6).fill(-1);
   for (let d1 = 0; d1 < bestLen && totalSpent < nodeBudget; d1++) {
     if (bestLen <= 14) break;
     const remBudget = nodeBudget - totalSpent;
     let depthBudget: number;
-    if (d1 <= 8) {
-      depthBudget = remBudget;
-    } else if (d1 === 9) {
-      depthBudget = Math.floor(remBudget * 0.35);
-    } else if (d1 === 10) {
-      depthBudget = Math.floor(remBudget * 0.65);
-    } else {
-      depthBudget = remBudget;
-    }
+    if (d1 <= 8) depthBudget = remBudget;
+    else if (d1 === 9) depthBudget = Math.floor(remBudget * 0.35);
+    else if (d1 === 10) depthBudget = Math.floor(remBudget * 0.65);
+    else depthBudget = remBudget;
     const perFrameCap = Math.max(1, Math.floor(depthBudget / 6));
     for (let f = 0; f < 6 && totalSpent < nodeBudget; f++) {
       if (d1 < frames[f].minD1 || d1 >= bestLen) continue;
@@ -1390,7 +1642,7 @@ function main(): void {
   const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
   initTables();
   const ids = readdirSync(I).sort();
-  const TOTAL_BUDGET = 25_000_000;
+  const TOTAL_BUDGET = 40_000_000;
   let remainingBudget = TOTAL_BUDGET;
 
   for (let idx = 0; idx < ids.length; idx++) {
