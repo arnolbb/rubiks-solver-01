@@ -1,5 +1,5 @@
-// 6-Axis Deterministic Kociemba Two-Phase Rubik's Cube Solver (Cycle 3: D4h Symmetry + Depth-7 G1 Hash Table)
-// Node 22 erasable TypeScript, zero external dependencies, deterministic node-count budgeting (no clock reads).
+// 6-Axis Deterministic Kociemba WASM G1-Sandwich Solver (Cycle 8: WASM Hot Engine + G1 Depth-9 + 2-bit Exact-P1)
+// Node 22 erasable TypeScript, zero external dependencies, deterministic work budgeting (no clock reads).
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -386,8 +386,6 @@ const M_TO_M2 = new Int8Array(18).fill(-1);
 for (let m2 = 0; m2 < 10; m2++) M_TO_M2[MOVES2[m2]] = m2;
 const NON_G1: number[] = [];
 for (let m = 0; m < 18; m++) if (M_TO_M2[m] === -1) NON_G1.push(m);
-const moveConj2 = new Uint8Array(10 * 16);
-const invMove2 = new Uint8Array(10);
 
 const MOVE_CP: Uint8Array[] = [];
 const MOVE_CO: Uint8Array[] = [];
@@ -457,14 +455,6 @@ export function leftTurnCube(m: number, src: Cube, dst: Cube): Cube {
       const nf = D4H[s].faceMap[face];
       const np = D4H[s].det < 0 ? 2 - pow : pow;
       moveConj[m * 16 + s] = nf * 3 + np;
-    }
-  }
-  for (let m2 = 0; m2 < 10; m2++) {
-    const m = MOVES2[m2];
-    const invM = ((m / 3) | 0) * 3 + (2 - (m % 3));
-    invMove2[m2] = M_TO_M2[invM];
-    for (let s = 0; s < 16; s++) {
-      moveConj2[m2 * 16 + s] = M_TO_M2[moveConj[m * 16 + s]];
     }
   }
 })();
@@ -687,8 +677,7 @@ const N_FRtoBR = 11880;
 const N_SLICE1 = 495;
 const N_FLIPSLICE = N_FLIP * N_SLICE1; // 1,013,760
 const N_FLIPSLICE_SYM = 64430;
-const EXACT_P1_EXPAND = 7; // marks exact 0..8, unknown = 9
-const EXACT_P1_UNKNOWN = 9;
+const N_EX2_BYTES = Math.ceil((N_FLIPSLICE_SYM * N_TWIST) / 4); // 35,227,104
 const N_SLICE2 = 24;
 const N_CPERM = 40320;
 const N_EPERM = 40320;
@@ -700,10 +689,92 @@ const N_UBtoDF = 1320;
 const N_DLtoDB = 132;
 const N_PARITY = 2;
 
-export const G1_DEPTH = 7;
-const G1_HASH_BITS = 18;
-const G1_HASH_SIZE = 1 << G1_HASH_BITS; // 262,144 slots
+export const G1_DEPTH = 9;
+const G1_HASH_BITS = 22;
+const G1_HASH_SIZE = 1 << G1_HASH_BITS; // 4,194,304 slots
 const G1_HASH_MASK = G1_HASH_SIZE - 1;
+const G1_Q_MAX = 4_500_000;
+
+// Bump-allocated offsets inside a single shared WebAssembly.Memory
+let memCursor = 0;
+const allocOff = (bytes: number, align = 4): number => {
+  memCursor = (memCursor + align - 1) & ~(align - 1);
+  const off = memCursor;
+  memCursor += bytes;
+  return off;
+};
+
+export const O = {
+  flip: allocOff(N_FLIP * 18 * 2),
+  twist: allocOff(N_TWIST * 18 * 2),
+  sliceMove: allocOff(N_SLICE1 * 18 * 2),
+  FRtoBR: allocOff(N_FRtoBR * 18 * 2),
+  URtoUL: allocOff(N_URtoUL * 18 * 2),
+  UBtoDF: allocOff(N_UBtoDF * 18 * 2),
+  DLtoDB: allocOff(N_DLtoDB * 18 * 2),
+  cpermMove18: allocOff(N_CPERM * 18 * 2),
+  epermMove10: allocOff(N_EPERM * 10 * 2),
+  mpermMove10: allocOff(N_SLICE2 * 10),
+  moves2: allocOff(10),
+  inM2: allocOff(18),
+  merge: allocOff(336 * 336 * 4),
+  dlToDbBit: allocOff(56),
+  mergeEPerm: allocOff(N_URtoDF * 2 * 2),
+  twistConj: allocOff(N_TWIST * 16 * 2),
+  flipConj: allocOff(N_FLIP * 16 * 2),
+  epermConj: allocOff(N_EPERM * 16 * 2),
+  mpermConj: allocOff(N_SLICE2 * 16),
+  twistToSym: allocOff(N_TWIST * 4),
+  cpermToSym: allocOff(N_CPERM * 4),
+  cpermSelfSym: allocOff(N_PERM_SYM * 2),
+  cpermSymToRaw: allocOff(N_PERM_SYM * 2),
+  sliceFlip: allocOff(N_SLICE1 * N_FLIP),
+  sliceTwist: allocOff(N_SLICE1 * N_TWIST),
+  twistFlipPrun: allocOff(N_TWIST_SYM * N_FLIP),
+  mcpermPrun: allocOff(N_PERM_SYM * N_SLICE2),
+  flipSliceToSym: allocOff(N_FLIPSLICE * 4),
+  flipSliceSelfSym: allocOff(N_FLIPSLICE_SYM * 2),
+  fsSymToFlip: allocOff(N_FLIPSLICE_SYM * 2),
+  fsSymToSlice: allocOff(N_FLIPSLICE_SYM * 2),
+  can1Slice: allocOff(N_SLICE1),
+  can1Twist: allocOff(N_TWIST),
+  can1Flip: allocOff(N_FLIP),
+  can2Slice: allocOff(N_SLICE1),
+  can2Twist: allocOff(N_TWIST),
+  can2Flip: allocOff(N_FLIP),
+  leftC: allocOff(18 * 24),
+  leftE: allocOff(18 * 24),
+  mask12ToSlice: allocOff(4096 * 2),
+  next1: allocOff(7 * 32),
+  next1Len: allocOff(7),
+  next1Rev: allocOff(7 * 32),
+  next1RevLen: allocOff(7),
+  next1RevNG1: allocOff(7 * 16),
+  next1RevNG1Len: allocOff(7),
+  cnk: allocOff(12 * 8 * 2),
+  path: allocOff(32),
+  sfx: allocOff(16),
+  stC: allocOff(10 * 8, 8),
+  stE: allocOff(10 * 12, 4),
+  stCperm: allocOff(32 * 4),
+  stFr: allocOff(32 * 4),
+  stUr: allocOff(32 * 4),
+  stUb: allocOff(32 * 4),
+  stDl: allocOff(32 * 4),
+  baseC: allocOff(6 * 8, 8),
+  baseE: allocOff(6 * 12, 4),
+  tmpPerm: allocOff(16),
+  mlpP: allocOff(20 * 18 * 4, 4),
+  mlpFl: allocOff(20 * 18 * 2, 2),
+  mlpTw: allocOff(20 * 18 * 2, 2),
+  mlpSl: allocOff(20 * 18 * 2, 2),
+  mlpM: allocOff(20 * 18, 4),
+  ex2: allocOff(N_EX2_BYTES, 4),
+  g1Keys: allocOff(G1_HASH_SIZE * 4, 4),
+  g1Dists: allocOff(G1_HASH_SIZE, 4),
+  bfsQ: allocOff(G1_Q_MAX * 4, 4),
+};
+const WASM_PAGES = Math.ceil(memCursor / 65536);
 
 const PARITY_MOVE = [
   Int8Array.from([1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1]),
@@ -750,6 +821,7 @@ const NEXT2 = Array.from({ length: 7 }, (_, last) => {
 
 export interface Tables {
   ready: boolean;
+  mem: WebAssembly.Memory;
   twist: Uint16Array;
   flip: Uint16Array;
   FRtoBR: Uint16Array;
@@ -786,24 +858,31 @@ export interface Tables {
   sliceFlip: Uint8Array;
   twistFlipPrun: Uint8Array;
   flipSliceToSym: Int32Array;
-  flipSliceSymToRaw: Int32Array;
   flipSliceSelfSym: Uint16Array;
-  exactP1: Uint8Array;
+  fsSymToFlip: Uint16Array;
+  fsSymToSlice: Uint16Array;
+  ex2: Uint8Array;
   can1Slice: Uint8Array;
   can1Twist: Uint8Array;
   can1Flip: Uint8Array;
+  can2Slice: Uint8Array;
+  can2Twist: Uint8Array;
+  can2Flip: Uint8Array;
+  leftC: Uint8Array;
+  leftE: Uint8Array;
+  mask12ToSlice: Uint16Array;
   mcpermPrun: Uint8Array;
   mepermPrun: Uint8Array;
   epermCCombPPrun: Uint8Array;
   cpermECombPPrun: Uint8Array;
-  g1Key1: Uint32Array;
-  g1Val: Uint16Array;
+  g1Keys: Uint32Array;
+  g1Dists: Uint8Array;
 }
 
 export const T = { ready: false } as Tables;
 
-function buildMoveTable18U16(corners: boolean, coord: keyof typeof COORD, size: number): Uint16Array {
-  const table = new Uint16Array(size * 18);
+function buildMoveTable18U16(corners: boolean, coord: keyof typeof COORD, size: number, out?: Uint16Array): Uint16Array {
+  const table = out ?? new Uint16Array(size * 18);
   const cube = new Cube();
   for (let i = 0; i < size; i++) {
     COORD[coord].set(cube, i);
@@ -821,9 +900,9 @@ function buildMoveTable18U16(corners: boolean, coord: keyof typeof COORD, size: 
 }
 
 // Fast permutation move table for 8-element permutations (0..7) without Cube allocations
-function buildPerm8MoveTable(isCorner: boolean, nMoves: number, movesList: number[]): Uint16Array {
+function buildPerm8MoveTable(isCorner: boolean, nMoves: number, movesList: number[], out?: Uint16Array): Uint16Array {
   const size = 40320;
-  const table = new Uint16Array(size * nMoves);
+  const table = out ?? new Uint16Array(size * nMoves);
   const perm = new Int8Array(8);
   const nextPerm = new Int8Array(8);
   const our = new Int8Array(8);
@@ -832,8 +911,6 @@ function buildPerm8MoveTable(isCorner: boolean, nMoves: number, movesList: numbe
     return isCorner ? Int8Array.from(c.cp.slice(0, 8)) : Int8Array.from(c.ep.slice(0, 8));
   });
 
-  // Precompute factoradic decode/encode directly on 8 elements
-  const FACT = [1, 1, 2, 6, 24, 120, 720, 5040];
   for (let idx = 0; idx < size; idx++) {
     let rem = idx;
     for (let i = 0; i < 8; i++) our[i] = i;
@@ -859,7 +936,6 @@ function buildPerm8MoveTable(isCorner: boolean, nMoves: number, movesList: numbe
       table[idx * nMoves + mi] = b;
     }
   }
-  void FACT;
   return table;
 }
 
@@ -935,8 +1011,9 @@ function buildSymClasses(
   return count;
 }
 
-function bfsPruning18(size: number, next: (i: number, m: number) => number): Uint8Array {
-  const table = new Uint8Array(size).fill(255);
+function bfsPruning18(size: number, next: (i: number, m: number) => number, out?: Uint8Array): Uint8Array {
+  const table = out ?? new Uint8Array(size);
+  table.fill(255);
   const queue = new Int32Array(size);
   let head = 0, tail = 0;
   table[0] = 0;
@@ -966,10 +1043,12 @@ function bfsSymPruning(
   toSym: Int32Array | Uint16Array,
   coordMove: (c: number, m: number) => number,
   coordConj: Uint16Array | Uint8Array,
-  coordHasParity: boolean
+  coordHasParity: boolean,
+  out?: Uint8Array
 ): Uint8Array {
   const total = nCls * nCoord;
-  const table = new Uint8Array(total).fill(255);
+  const table = out ?? new Uint8Array(total);
+  table.fill(255);
   const queue = new Int32Array(total);
   let head = 0, tail = 0;
   table[0] = 0;
@@ -1014,310 +1093,853 @@ function bfsSymPruning(
   return table;
 }
 
-// Canonicalize (cperm, eperm, mperm) -> [key1, epermCanon, mpermCanon, symTotal]
-// where symTotal satisfies conj((cp, ep, mp), symTotal) == (symToRaw[cCls], epCanon, mpCanon)
-function g1Canon(cp: number, ep: number, mp: number): [number, number, number, number] {
-  const cs = T.cpermToSym[cp];
-  const cCls = cs >> 4;
-  const cSym = cs & 15;
-  let epC = T.epermConj[ep * 16 + cSym];
-  let mpC = T.mpermConj[mp * 16 + cSym];
-  let symTotal = cSym;
-  const ss = T.cpermSelfSym[cCls];
-  if (ss !== 1) {
-    let bestPair = (epC << 5) | mpC;
-    for (let s = 1; s < 16; s++) {
-      if (((ss >> s) & 1) === 0) continue;
-      const es = T.epermConj[epC * 16 + s];
-      const ms = T.mpermConj[mpC * 16 + s];
-      const pair = (es << 5) | ms;
-      if (pair < bestPair) {
-        bestPair = pair;
-        symTotal = symMult[s * 16 + cSym];
-      }
-    }
-    epC = bestPair >> 5;
-    mpC = bestPair & 31;
-  }
-  return [(cCls << 16) | epC, epC, mpC, symTotal];
+// ---------------------------------------------------------------- Inline WASM Engine & Tables
+
+export interface WasmEngine {
+  buildExactP1(): void;
+  g1Key(cp: number, ep: number, mp: number): number;
+  g1Lookup(cp: number, ep: number, mp: number): number;
+  buildG1Hash(): number;
+  coordExtract(ccOff: number, eeOff: number, mode: number): void;
+  runTask(fIdx: number, D: number, k: number, d1: number, bestLen: number, budget: number): number;
 }
 
-function g1HashInsert(key1: number, mp: number, prevM2: number, dist: number): boolean {
-  let h = (Math.imul(key1 ^ (mp << 23), 0x9e3779b1) >>> (32 - G1_HASH_BITS)) & G1_HASH_MASK;
-  const k1 = key1 >>> 0;
+const OP_END = 0x0b;
+const OP_RETURN = 0x0f;
+const OP_DROP = 0x1a;
+const OP_SELECT = 0x1b;
+const OP_EQZ = 0x45;
+const OP_EQ = 0x46;
+const OP_NE = 0x47;
+const OP_LT_S = 0x48;
+const OP_LT_U = 0x49;
+const OP_GT_S = 0x4a;
+const OP_GT_U = 0x4b;
+const OP_LE_S = 0x4c;
+const OP_LE_U = 0x4d;
+const OP_GE_S = 0x4e;
+const OP_GE_U = 0x4f;
+const OP_CTZ = 0x68;
+const OP_ADD = 0x6a;
+const OP_SUB = 0x6b;
+const OP_MUL = 0x6c;
+const OP_DIV_U = 0x6e;
+const OP_REM_U = 0x70;
+const OP_AND = 0x71;
+const OP_OR = 0x72;
+const OP_XOR = 0x73;
+const OP_SHL = 0x74;
+const OP_SHR_S = 0x75;
+const OP_SHR_U = 0x76;
+
+function uleb(v: number, out: number[]): void {
+  let x = v >>> 0;
+  do {
+    let b = x & 0x7f;
+    x >>>= 7;
+    if (x !== 0) b |= 0x80;
+    out.push(b);
+  } while (x !== 0);
+}
+
+function sleb(v: number, out: number[]): void {
+  let x = v | 0;
   for (;;) {
-    const existing = T.g1Val[h];
-    if (existing === 0) {
-      T.g1Key1[h] = k1;
-      T.g1Val[h] = (mp << 8) | (prevM2 << 4) | (dist + 1);
-      return true;
+    const b = x & 0x7f;
+    x >>= 7;
+    if ((x === 0 && (b & 0x40) === 0) || (x === -1 && (b & 0x40) !== 0)) {
+      out.push(b);
+      return;
     }
-    if (T.g1Key1[h] === k1 && (existing >> 8) === mp) {
-      return false;
-    }
-    h = (h + 1) & G1_HASH_MASK;
+    out.push(b | 0x80);
   }
+}
+
+class FnB {
+  code: number[] = [];
+  stack: number[] = [];
+  nParams: number;
+  nextLocal: number;
+
+  constructor(nParams: number, nLocals: number) {
+    this.nParams = nParams;
+    this.nextLocal = nParams + nLocals;
+  }
+
+  local(): number {
+    return this.nextLocal++;
+  }
+
+  op(o: number): this { this.code.push(o); return this; }
+  c(v: number): this { this.code.push(0x41); sleb(v, this.code); return this; }
+  lg(i: number): this { this.code.push(0x20); uleb(i, this.code); return this; }
+  ls(i: number): this { this.code.push(0x21); uleb(i, this.code); return this; }
+  lt(i: number): this { this.code.push(0x22); uleb(i, this.code); return this; }
+  gg(i: number): this { this.code.push(0x23); uleb(i, this.code); return this; }
+  gs(i: number): this { this.code.push(0x24); uleb(i, this.code); return this; }
+  ld32(off = 0): this { this.code.push(0x28, 0x02); uleb(off, this.code); return this; }
+  ld8(off = 0): this { this.code.push(0x2d, 0x00); uleb(off, this.code); return this; }
+  ld16(off = 0): this { this.code.push(0x2f, 0x01); uleb(off, this.code); return this; }
+  st32(off = 0): this { this.code.push(0x36, 0x02); uleb(off, this.code); return this; }
+  st8(off = 0): this { this.code.push(0x3a, 0x00); uleb(off, this.code); return this; }
+  st16(off = 0): this { this.code.push(0x3b, 0x01); uleb(off, this.code); return this; }
+  call(fn: number): this { this.code.push(0x10); uleb(fn, this.code); return this; }
+
+  block(t = 0x40): number { const id = this.stack.length; this.stack.push(id); this.code.push(0x02, t); return id; }
+  loop(t = 0x40): number { const id = this.stack.length; this.stack.push(id); this.code.push(0x03, t); return id; }
+  if_(t = 0x40): this { this.stack.push(this.stack.length); this.code.push(0x04, t); return this; }
+  else_(): this { this.code.push(0x05); return this; }
+  end(): this { this.stack.pop(); this.code.push(OP_END); return this; }
+  brTo(targetId: number): this { this.code.push(0x0c); uleb(this.stack.length - 1 - targetId, this.code); return this; }
+  brIfTo(targetId: number): this { this.code.push(0x0d); uleb(this.stack.length - 1 - targetId, this.code); return this; }
+
+  whileLoop(cond: () => void, body: (brk: number) => void): void {
+    const blk = this.block();
+    const lp = this.loop();
+    cond();
+    this.op(OP_EQZ).brIfTo(blk);
+    body(blk);
+    this.brTo(lp);
+    this.end();
+    this.end();
+  }
+
+  forRange(iLoc: number, start: () => void, endExcl: () => void, body: (brk: number, cont: number) => void): void {
+    start();
+    this.ls(iLoc);
+    const blk = this.block();
+    const lp = this.loop();
+    this.lg(iLoc);
+    endExcl();
+    this.op(OP_GE_S).brIfTo(blk);
+    const cont = this.block();
+    body(blk, cont);
+    this.end();
+    this.lg(iLoc).c(1).op(OP_ADD).ls(iLoc);
+    this.brTo(lp);
+    this.end();
+    this.end();
+  }
+
+  forRev(iLoc: number, startIncl: () => void, body: () => void): void {
+    startIncl();
+    this.ls(iLoc);
+    const blk = this.block();
+    const lp = this.loop();
+    this.lg(iLoc).c(0).op(OP_LT_S).brIfTo(blk);
+    body();
+    this.lg(iLoc).c(1).op(OP_SUB).ls(iLoc);
+    this.brTo(lp);
+    this.end();
+    this.end();
+  }
+
+  clampGlobalMin(gIdx: number, valExpr: () => void): void {
+    this.gg(gIdx);
+    valExpr();
+    this.op(OP_GT_S).if_();
+    valExpr();
+    this.gs(gIdx).end();
+  }
+}
+
+function compileWasmEngine(mem: WebAssembly.Memory, onHit: (d1: number, cp: number, ep: number, mp: number, extraM: number) => number): WasmEngine {
+  const G_SPENT = 0, G_BUDGET = 1, G_BEST = 2, G_VALID_C = 3, G_VALID_E = 4;
+  const G_D = 5, G_K = 6, G_D1 = 7, G_CUR_CC = 8, G_CUR_EE = 9;
+  const N_GLOBALS = 10;
+
+  interface FnDef { name: string | null; nParams: number; hasRet: boolean; builder: (b: FnB) => void; idx: number; typeIdx: number; }
+  const types: { nP: number; hasRet: boolean }[] = [{ nP: 5, hasRet: true }];
+  const getType = (nP: number, hasRet: boolean): number => {
+    for (let i = 0; i < types.length; i++) if (types[i].nP === nP && types[i].hasRet === hasRet) return i;
+    types.push({ nP, hasRet });
+    return types.length - 1;
+  };
+
+  const fns: FnDef[] = [];
+  const regFn = (name: string | null, nParams: number, hasRet: boolean, builder: (b: FnB) => void): number => {
+    const idx = fns.length + 1; // 0 is import env.onHit
+    fns.push({ name, nParams, hasRet, builder, idx, typeIdx: getType(nParams, hasRet) });
+    return idx;
+  };
+
+  const FN_ON_HIT = 0;
+  const FN_G1_KEY = regFn('g1Key', 3, true, (b) => {
+    const [cp, ep, mp] = [0, 1, 2];
+    const cs = b.local(), cCls = b.local(), cSym = b.local(), epC = b.local(), mpC = b.local();
+    const ss = b.local(), best = b.local(), s = b.local(), p = b.local();
+    b.lg(cp).c(2).op(OP_SHL).ld32(O.cpermToSym).ls(cs);
+    b.lg(cs).c(4).op(OP_SHR_U).ls(cCls);
+    b.lg(cs).c(15).op(OP_AND).ls(cSym);
+    b.lg(ep).c(4).op(OP_SHL).lg(cSym).op(OP_OR).c(1).op(OP_SHL).ld16(O.epermConj).ls(epC);
+    b.lg(mp).c(4).op(OP_SHL).lg(cSym).op(OP_OR).ld8(O.mpermConj).ls(mpC);
+    b.lg(cCls).c(1).op(OP_SHL).ld16(O.cpermSelfSym).lt(ss).c(1).op(OP_NE).if_();
+    b.lg(epC).c(5).op(OP_SHL).lg(mpC).op(OP_OR).ls(best);
+    b.forRange(s, () => b.c(1), () => b.c(16), () => {
+      b.lg(ss).lg(s).op(OP_SHR_U).c(1).op(OP_AND).if_();
+      b.lg(epC).c(4).op(OP_SHL).lg(s).op(OP_OR).c(1).op(OP_SHL).ld16(O.epermConj).c(5).op(OP_SHL)
+        .lg(mpC).c(4).op(OP_SHL).lg(s).op(OP_OR).ld8(O.mpermConj).op(OP_OR).lt(p)
+        .lg(best).op(OP_LT_U).if_().lg(p).ls(best).end();
+      b.end();
+    });
+    b.lg(best).c(5).op(OP_SHR_U).ls(epC);
+    b.lg(best).c(31).op(OP_AND).ls(mpC);
+    b.end();
+    b.lg(cCls).c(24).op(OP_MUL).lg(mpC).op(OP_ADD).c(40320).op(OP_MUL).lg(epC).op(OP_ADD).c(1).op(OP_ADD);
+  });
+
+  const FN_G1_INSERT = regFn(null, 2, true, (b) => {
+    const [k, d] = [0, 1];
+    const h = b.local(), e = b.local();
+    b.lg(k).c(0x9e3779b1 | 0).op(OP_MUL).c(32 - G1_HASH_BITS).op(OP_SHR_U).c(G1_HASH_MASK).op(OP_AND).ls(h);
+    const lp = b.loop();
+    b.lg(h).c(2).op(OP_SHL).ld32(O.g1Keys).lt(e).op(OP_EQZ).if_();
+    b.lg(h).c(2).op(OP_SHL).lg(k).st32(O.g1Keys);
+    b.lg(h).lg(d).st8(O.g1Dists);
+    b.c(1).op(OP_RETURN).end();
+    b.lg(e).lg(k).op(OP_EQ).if_().c(0).op(OP_RETURN).end();
+    b.lg(h).c(1).op(OP_ADD).c(G1_HASH_MASK).op(OP_AND).ls(h);
+    b.brTo(lp).end();
+    b.c(0);
+  });
+
+  const FN_G1_LOOKUP = regFn('g1Lookup', 3, true, (b) => {
+    const [cp, ep, mp] = [0, 1, 2];
+    const k = b.local(), h = b.local(), e = b.local();
+    b.lg(cp).lg(ep).lg(mp).call(FN_G1_KEY).lt(k)
+      .c(0x9e3779b1 | 0).op(OP_MUL).c(32 - G1_HASH_BITS).op(OP_SHR_U).c(G1_HASH_MASK).op(OP_AND).ls(h);
+    const lp = b.loop();
+    b.lg(h).c(2).op(OP_SHL).ld32(O.g1Keys).lt(e).op(OP_EQZ).if_().c(-1).op(OP_RETURN).end();
+    b.lg(e).lg(k).op(OP_EQ).if_().lg(h).ld8(O.g1Dists).op(OP_RETURN).end();
+    b.lg(h).c(1).op(OP_ADD).c(G1_HASH_MASK).op(OP_AND).ls(h);
+    b.brTo(lp).end();
+    b.c(-1);
+  });
+
+  regFn('buildG1Hash', 0, true, (b) => {
+    const head = b.local(), tail = b.local(), depthEnd = b.local(), count = b.local();
+    const d = b.local(), push = b.local(), k0 = b.local(), ep = b.local(), cm = b.local();
+    const mp = b.local(), cCls = b.local(), cpRaw = b.local(), m2 = b.local(), m = b.local();
+    const ncp = b.local(), nep = b.local(), nmp = b.local(), nk = b.local();
+    b.c(1).c(0).call(FN_G1_INSERT).op(OP_DROP);
+    b.c(0).c(0).st32(O.bfsQ);
+    b.c(0).ls(head).c(1).ls(tail).c(1).ls(depthEnd).c(1).ls(count);
+    b.forRange(d, () => b.c(0), () => b.c(G1_DEPTH), () => {
+      b.lg(d).c(G1_DEPTH - 1).op(OP_LT_S).ls(push);
+      b.whileLoop(() => { b.lg(head).lg(depthEnd).op(OP_LT_S); }, () => {
+        b.lg(head).c(2).op(OP_SHL).ld32(O.bfsQ).ls(k0);
+        b.lg(head).c(1).op(OP_ADD).ls(head);
+        b.lg(k0).c(40320).op(OP_REM_U).ls(ep);
+        b.lg(k0).c(40320).op(OP_DIV_U).lt(cm).c(24).op(OP_REM_U).ls(mp);
+        b.lg(cm).c(24).op(OP_DIV_U).c(1).op(OP_SHL).ld16(O.cpermSymToRaw).ls(cpRaw);
+        b.forRange(m2, () => b.c(0), () => b.c(10), () => {
+          b.lg(m2).ld8(O.moves2).ls(m);
+          b.lg(cpRaw).c(18).op(OP_MUL).lg(m).op(OP_ADD).c(1).op(OP_SHL).ld16(O.cpermMove18).ls(ncp);
+          b.lg(ep).c(10).op(OP_MUL).lg(m2).op(OP_ADD).c(1).op(OP_SHL).ld16(O.epermMove10).ls(nep);
+          b.lg(mp).c(10).op(OP_MUL).lg(m2).op(OP_ADD).ld8(O.mpermMove10).ls(nmp);
+          b.lg(ncp).lg(nep).lg(nmp).call(FN_G1_KEY).lt(nk).lg(d).c(1).op(OP_ADD).call(FN_G1_INSERT).if_();
+          b.lg(count).c(1).op(OP_ADD).ls(count);
+          b.lg(push).if_().lg(tail).c(2).op(OP_SHL).lg(nk).c(1).op(OP_SUB).st32(O.bfsQ).lg(tail).c(1).op(OP_ADD).ls(tail).end();
+          b.end();
+        });
+      });
+      b.lg(tail).ls(depthEnd);
+    });
+    b.lg(count);
+  });
+
+  regFn('buildExactP1', 0, false, (b) => {
+    const head = b.local(), tail = b.local(), depthEnd = b.local(), d = b.local(), nd = b.local();
+    const code = b.local(), push = b.local(), packed = b.local(), fsCls = b.local(), tw = b.local();
+    const fb = b.local(), tb = b.local(), sb = b.local(), m = b.local(), nfl = b.local(), nsl = b.local();
+    const fsInfo = b.local(), nCls = b.local(), sym = b.local(), twC = b.local(), ss = b.local();
+    const base = b.local(), np = b.local(), bIdx = b.local(), sh = b.local(), bv = b.local();
+    const s = b.local(), twS = b.local();
+
+    b.c(0).c(0).ld8(O.ex2).c(0xfc).op(OP_AND).st8(O.ex2);
+    b.c(0).c(0).st32(O.bfsQ);
+    b.c(0).ls(head).c(1).ls(tail).c(1).ls(depthEnd).c(0).ls(d);
+    b.whileLoop(() => { b.lg(head).lg(tail).op(OP_LT_S).lg(d).c(7).op(OP_LE_S).op(OP_AND); }, () => {
+      b.lg(d).c(1).op(OP_ADD).lt(nd).c(6).op(OP_LE_S).if_(0x7f).c(0).else_().lg(nd).c(6).op(OP_SUB).end().ls(code);
+      b.lg(nd).c(7).op(OP_LE_S).ls(push);
+      b.whileLoop(() => { b.lg(head).lg(depthEnd).op(OP_LT_S); }, () => {
+        b.lg(head).c(2).op(OP_SHL).ld32(O.bfsQ).ls(packed);
+        b.lg(head).c(1).op(OP_ADD).ls(head);
+        b.lg(packed).c(12).op(OP_SHR_U).ls(fsCls);
+        b.lg(packed).c(4095).op(OP_AND).ls(tw);
+        b.lg(fsCls).c(1).op(OP_SHL).ld16(O.fsSymToFlip).c(18).op(OP_MUL).ls(fb);
+        b.lg(tw).c(18).op(OP_MUL).ls(tb);
+        b.lg(fsCls).c(1).op(OP_SHL).ld16(O.fsSymToSlice).c(18).op(OP_MUL).ls(sb);
+        b.forRange(m, () => b.c(0), () => b.c(18), () => {
+          b.lg(fb).lg(m).op(OP_ADD).c(1).op(OP_SHL).ld16(O.flip).ls(nfl);
+          b.lg(sb).lg(m).op(OP_ADD).c(1).op(OP_SHL).ld16(O.sliceMove).ls(nsl);
+          b.lg(nfl).c(495).op(OP_MUL).lg(nsl).op(OP_ADD).c(2).op(OP_SHL).ld32(O.flipSliceToSym).ls(fsInfo);
+          b.lg(fsInfo).c(4).op(OP_SHR_U).ls(nCls);
+          b.lg(fsInfo).c(15).op(OP_AND).ls(sym);
+          b.lg(tb).lg(m).op(OP_ADD).c(1).op(OP_SHL).ld16(O.twist).c(4).op(OP_SHL).lg(sym).op(OP_OR).c(1).op(OP_SHL).ld16(O.twistConj).ls(twC);
+          b.lg(nCls).c(1).op(OP_SHL).ld16(O.flipSliceSelfSym).ls(ss);
+          b.lg(nCls).c(2187).op(OP_MUL).ls(base);
+          const emitMark = (twVal: number): void => {
+            b.lg(base).lg(twVal).op(OP_ADD).lt(np).c(2).op(OP_SHR_U).ls(bIdx);
+            b.lg(np).c(3).op(OP_AND).c(1).op(OP_SHL).ls(sh);
+            b.lg(bIdx).ld8(O.ex2).lt(bv).lg(sh).op(OP_SHR_U).c(3).op(OP_AND).c(3).op(OP_EQ).if_();
+            b.lg(bIdx).lg(bv).c(3).lg(sh).op(OP_SHL).c(-1).op(OP_XOR).op(OP_AND).lg(code).lg(sh).op(OP_SHL).op(OP_OR).st8(O.ex2);
+            b.lg(push).if_().lg(tail).c(2).op(OP_SHL).lg(nCls).c(12).op(OP_SHL).lg(twVal).op(OP_OR).st32(O.bfsQ).lg(tail).c(1).op(OP_ADD).ls(tail).end();
+            b.end();
+          };
+          b.lg(ss).c(1).op(OP_EQ).if_();
+          emitMark(twC);
+          b.else_();
+          b.forRange(s, () => b.c(0), () => b.c(16), () => {
+            b.lg(ss).lg(s).op(OP_SHR_U).c(1).op(OP_AND).if_();
+            b.lg(twC).c(4).op(OP_SHL).lg(s).op(OP_OR).c(1).op(OP_SHL).ld16(O.twistConj).ls(twS);
+            emitMark(twS);
+            b.end();
+          });
+          b.end();
+        });
+      });
+      b.lg(nd).ls(d).lg(tail).ls(depthEnd);
+    });
+  });
+
+  const rotateTmpPerm = (b: FnB, jLoc: number, targetExpr: () => void, iLoc: number, tLoc: number, kLoc: number): void => {
+    b.c(0).ls(kLoc);
+    b.whileLoop(() => { b.lg(jLoc).ld8(O.tmpPerm); targetExpr(); b.op(OP_NE); }, () => {
+      b.c(0).ld8(O.tmpPerm).ls(tLoc);
+      b.forRange(iLoc, () => b.c(0), () => b.lg(jLoc), () => {
+        b.lg(iLoc).lg(iLoc).c(1).op(OP_ADD).ld8(O.tmpPerm).st8(O.tmpPerm);
+      });
+      b.lg(jLoc).lg(tLoc).st8(O.tmpPerm);
+      b.lg(kLoc).c(1).op(OP_ADD).ls(kLoc);
+    });
+  };
+
+  const FN_PERM_IDX_FWD = regFn(null, 4, true, (b) => {
+    const [eeOff, start, end, maxB] = [0, 1, 2, 3];
+    const a = b.local(), bv = b.local(), x = b.local(), j = b.local(), p = b.local();
+    const k = b.local(), i = b.local(), t = b.local();
+    b.c(0).ls(a).c(0).ls(bv).c(0).ls(x);
+    b.forRange(j, () => b.c(0), () => b.c(12), () => {
+      b.lg(eeOff).lg(j).op(OP_ADD).ld8(0).ls(p);
+      b.lg(p).c(12).op(OP_GE_S).if_().lg(p).c(12).op(OP_SUB).ls(p).end();
+      b.lg(p).lg(start).op(OP_GE_S).lg(p).lg(end).op(OP_LE_S).op(OP_AND).if_();
+      b.lg(a).lg(j).c(3).op(OP_SHL).lg(x).c(1).op(OP_ADD).op(OP_OR).c(1).op(OP_SHL).ld16(O.cnk).op(OP_ADD).ls(a);
+      b.lg(x).lg(p).st8(O.tmpPerm);
+      b.lg(x).c(1).op(OP_ADD).ls(x);
+      b.end();
+    });
+    b.forRev(j, () => b.lg(end).lg(start).op(OP_SUB), () => {
+      rotateTmpPerm(b, j, () => { b.lg(start).lg(j).op(OP_ADD); }, i, t, k);
+      b.lg(j).c(1).op(OP_ADD).lg(bv).op(OP_MUL).lg(k).op(OP_ADD).ls(bv);
+    });
+    b.lg(a).lg(maxB).op(OP_MUL).lg(bv).op(OP_ADD);
+  });
+
+  const FN_COORD_EXTRACT = regFn('coordExtract', 3, false, (b) => {
+    const [ccOff, eeOff, mode] = [0, 1, 2];
+    const a = b.local(), bv = b.local(), x = b.local(), j = b.local(), p = b.local();
+    const k = b.local(), i = b.local(), t = b.local();
+    b.lg(mode).op(OP_EQZ).if_();
+    // CPerm -> stCperm[0]
+    b.forRange(j, () => b.c(0), () => b.c(8), () => {
+      b.lg(j).lg(ccOff).lg(j).op(OP_ADD).ld8(0).c(7).op(OP_AND).st8(O.tmpPerm);
+    });
+    b.c(0).ls(bv);
+    b.forRev(j, () => b.c(7), () => {
+      rotateTmpPerm(b, j, () => { b.lg(j); }, i, t, k);
+      b.lg(j).c(1).op(OP_ADD).lg(bv).op(OP_MUL).lg(k).op(OP_ADD).ls(bv);
+    });
+    b.c(0).lg(bv).st32(O.stCperm);
+    // FRtoBR -> stFr[0]
+    b.c(0).ls(a).c(0).ls(bv).c(0).ls(x);
+    b.forRev(j, () => b.c(11), () => {
+      b.lg(eeOff).lg(j).op(OP_ADD).ld8(0).ls(p);
+      b.lg(p).c(12).op(OP_GE_S).if_().lg(p).c(12).op(OP_SUB).ls(p).end();
+      b.lg(p).c(8).op(OP_GE_S).if_();
+      b.lg(a).c(11).lg(j).op(OP_SUB).c(3).op(OP_SHL).lg(x).c(1).op(OP_ADD).op(OP_OR).c(1).op(OP_SHL).ld16(O.cnk).op(OP_ADD).ls(a);
+      b.c(3).lg(x).op(OP_SUB).lg(p).st8(O.tmpPerm);
+      b.lg(x).c(1).op(OP_ADD).ls(x);
+      b.end();
+    });
+    b.forRev(j, () => b.c(3), () => {
+      rotateTmpPerm(b, j, () => { b.c(8).lg(j).op(OP_ADD); }, i, t, k);
+      b.lg(j).c(1).op(OP_ADD).lg(bv).op(OP_MUL).lg(k).op(OP_ADD).ls(bv);
+    });
+    b.c(0).lg(a).c(24).op(OP_MUL).lg(bv).op(OP_ADD).st32(O.stFr);
+    b.else_();
+    // mode === 1: URtoUL, UBtoDF, DLtoDB
+    b.c(0).lg(eeOff).c(0).c(2).c(6).call(FN_PERM_IDX_FWD).st32(O.stUr);
+    b.c(0).lg(eeOff).c(3).c(5).c(6).call(FN_PERM_IDX_FWD).st32(O.stUb);
+    b.c(0).lg(eeOff).c(6).c(7).c(2).call(FN_PERM_IDX_FWD).st32(O.stDl);
+    b.end();
+  });
+
+  const FN_CHECK_LEAF = regFn(null, 1, false, (b) => {
+    const [depth1] = [0];
+    const d2Lim = b.local(), vc = b.local(), ve = b.local(), i = b.local(), m = b.local();
+    const cp = b.local(), mp = b.local(), cs = b.local(), cap = b.local(), maxP2 = b.local();
+    const urtodf = b.local(), ep = b.local(), gd = b.local();
+    const m2 = b.local(), ncp = b.local(), nep = b.local(), nmp = b.local(), ngd = b.local();
+
+    b.gg(G_SPENT).c(2).op(OP_ADD).gs(G_SPENT);
+    b.gg(G_BEST).c(1).op(OP_SUB).lg(depth1).op(OP_SUB).gg(G_K).op(OP_SUB).lt(d2Lim).c(0).op(OP_LT_S).if_().op(OP_RETURN).end();
+    b.gg(G_VALID_C).lt(vc).c(0).op(OP_LT_S).if_();
+    b.gg(G_CUR_CC).gg(G_CUR_EE).c(0).call(FN_COORD_EXTRACT);
+    b.c(0).ls(vc);
+    b.end();
+    b.forRange(i, () => b.lg(vc), () => b.lg(depth1), () => {
+      b.lg(i).ld8(O.path).ls(m);
+      b.lg(i).c(1).op(OP_ADD).c(2).op(OP_SHL).lg(i).c(2).op(OP_SHL).ld32(O.stCperm).c(18).op(OP_MUL).lg(m).op(OP_ADD).c(1).op(OP_SHL).ld16(O.cpermMove18).st32(O.stCperm);
+      b.lg(i).c(1).op(OP_ADD).c(2).op(OP_SHL).lg(i).c(2).op(OP_SHL).ld32(O.stFr).c(18).op(OP_MUL).lg(m).op(OP_ADD).c(1).op(OP_SHL).ld16(O.FRtoBR).st32(O.stFr);
+    });
+    b.lg(depth1).gs(G_VALID_C);
+
+    b.lg(depth1).c(2).op(OP_SHL).ld32(O.stCperm).ls(cp);
+    b.lg(depth1).c(2).op(OP_SHL).ld32(O.stFr).c(24).op(OP_REM_U).ls(mp);
+    b.lg(cp).c(2).op(OP_SHL).ld32(O.cpermToSym).ls(cs);
+    b.lg(d2Lim).c(G1_DEPTH).op(OP_LT_S).if_(0x7f).lg(d2Lim).else_().c(G1_DEPTH).end().ls(cap);
+    b.gg(G_D).c(9).op(OP_LE_S).lg(d2Lim).c(9).op(OP_GE_S).op(OP_AND).if_(0x7f).c(10).else_().lg(cap).end().ls(maxP2);
+    b.lg(cs).c(4).op(OP_SHR_U).c(24).op(OP_MUL)
+      .lg(mp).c(4).op(OP_SHL).lg(cs).c(15).op(OP_AND).op(OP_OR).ld8(O.mpermConj).op(OP_ADD)
+      .ld8(O.mcpermPrun).lg(maxP2).c(1).op(OP_ADD).op(OP_GT_S).if_().op(OP_RETURN).end();
+
+    b.gg(G_VALID_E).lt(ve).c(0).op(OP_LT_S).if_();
+    b.gg(G_CUR_CC).gg(G_CUR_EE).c(1).call(FN_COORD_EXTRACT);
+    b.c(0).ls(ve);
+    b.end();
+    b.forRange(i, () => b.lg(ve), () => b.lg(depth1), () => {
+      b.lg(i).ld8(O.path).ls(m);
+      b.lg(i).c(1).op(OP_ADD).c(2).op(OP_SHL).lg(i).c(2).op(OP_SHL).ld32(O.stUr).c(18).op(OP_MUL).lg(m).op(OP_ADD).c(1).op(OP_SHL).ld16(O.URtoUL).st32(O.stUr);
+      b.lg(i).c(1).op(OP_ADD).c(2).op(OP_SHL).lg(i).c(2).op(OP_SHL).ld32(O.stUb).c(18).op(OP_MUL).lg(m).op(OP_ADD).c(1).op(OP_SHL).ld16(O.UBtoDF).st32(O.stUb);
+      b.lg(i).c(1).op(OP_ADD).c(2).op(OP_SHL).lg(i).c(2).op(OP_SHL).ld32(O.stDl).c(18).op(OP_MUL).lg(m).op(OP_ADD).c(1).op(OP_SHL).ld16(O.DLtoDB).st32(O.stDl);
+    });
+    b.lg(depth1).gs(G_VALID_E);
+
+    b.lg(depth1).c(2).op(OP_SHL).ld32(O.stUr).c(336).op(OP_MUL).lg(depth1).c(2).op(OP_SHL).ld32(O.stUb).op(OP_ADD).c(2).op(OP_SHL).ld32(O.merge).ls(urtodf);
+    b.lg(urtodf).c(1).op(OP_SHL).lg(depth1).c(2).op(OP_SHL).ld32(O.stDl).ld8(O.dlToDbBit).op(OP_OR).c(1).op(OP_SHL).ld16(O.mergeEPerm).ls(ep);
+
+    b.lg(cp).lg(ep).lg(mp).call(FN_G1_LOOKUP).ls(gd);
+    b.lg(gd).c(0).op(OP_GE_S).lg(gd).lg(d2Lim).c(1).op(OP_ADD).op(OP_LE_S).op(OP_AND).if_();
+    b.lg(depth1).lg(cp).lg(ep).lg(mp).c(-1).call(FN_ON_HIT).gs(G_BEST);
+    b.op(OP_RETURN).end();
+
+    b.gg(G_D).c(9).op(OP_LE_S).lg(d2Lim).c(9).op(OP_GE_S).op(OP_AND).if_();
+    b.forRange(m2, () => b.c(0), () => b.c(10), () => {
+      b.lg(m2).ld8(O.moves2).ls(m);
+      b.lg(cp).c(18).op(OP_MUL).lg(m).op(OP_ADD).c(1).op(OP_SHL).ld16(O.cpermMove18).ls(ncp);
+      b.lg(ep).c(10).op(OP_MUL).lg(m2).op(OP_ADD).c(1).op(OP_SHL).ld16(O.epermMove10).ls(nep);
+      b.lg(mp).c(10).op(OP_MUL).lg(m2).op(OP_ADD).ld8(O.mpermMove10).ls(nmp);
+      b.lg(ncp).lg(nep).lg(nmp).call(FN_G1_LOOKUP).ls(ngd);
+      b.lg(ngd).c(0).op(OP_GE_S).lg(ngd).lg(d2Lim).op(OP_LE_S).op(OP_AND).if_();
+      b.lg(depth1).lg(ncp).lg(nep).lg(nmp).lg(m).call(FN_ON_HIT).gs(G_BEST);
+      b.op(OP_RETURN).end();
+    });
+    b.end();
+  });
+
+  const FN_P1 = regFn(null, 6, false, (b) => {
+    const [depth, togo, fl, tw, sl, last] = [0, 1, 2, 3, 4, 5];
+    const fb = b.local(), tb = b.local(), sb = b.local(), nLen = b.local(), nBase = b.local(), i = b.local();
+    const m0 = b.local(), tw1 = b.local(), fl1 = b.local(), sl1 = b.local();
+    const fb1 = b.local(), tb1 = b.local(), sb1 = b.local(), nLen1 = b.local(), nBase1 = b.local(), j = b.local();
+    const m1 = b.local(), tw2 = b.local(), fl2 = b.local(), sl2 = b.local();
+    const fb2 = b.local(), tb2 = b.local(), sb2 = b.local(), nLen2 = b.local(), nBase2 = b.local(), q = b.local();
+    const m2 = b.local(), ntogo = b.local(), m = b.local(), fsInfo = b.local(), p = b.local(), code = b.local(), ts = b.local();
+    const baseIdx = b.local(), survMask = b.local(), thresh = b.local(), idx = b.local();
+
+    b.gg(G_SPENT).c(3).op(OP_ADD).gs(G_SPENT);
+    b.gg(G_SPENT).gg(G_BUDGET).op(OP_GT_S).if_().op(OP_RETURN).end();
+    b.clampGlobalMin(G_VALID_C, () => b.lg(depth));
+    b.clampGlobalMin(G_VALID_E, () => b.lg(depth));
+
+    b.lg(fl).c(18).op(OP_MUL).ls(fb);
+    b.lg(tw).c(18).op(OP_MUL).ls(tb);
+    b.lg(sl).c(18).op(OP_MUL).ls(sb);
+    b.lg(last).ld8(O.next1Len).ls(nLen);
+    b.lg(last).c(5).op(OP_SHL).ls(nBase);
+
+    b.lg(togo).c(3).op(OP_EQ).if_();
+    b.forRange(i, () => b.c(0), () => b.lg(nLen), (_blk0, cont0) => {
+      b.lg(nBase).lg(i).op(OP_ADD).ld8(O.next1).ls(m0);
+      b.lg(fb).lg(m0).op(OP_ADD).c(1).op(OP_SHL).ld16(O.flip).lt(fl1).ld8(O.can2Flip).op(OP_EQZ).brIfTo(cont0);
+      b.lg(tb).lg(m0).op(OP_ADD).c(1).op(OP_SHL).ld16(O.twist).lt(tw1).ld8(O.can2Twist).op(OP_EQZ).brIfTo(cont0);
+      b.lg(sb).lg(m0).op(OP_ADD).c(1).op(OP_SHL).ld16(O.sliceMove).lt(sl1).ld8(O.can2Slice).op(OP_EQZ).brIfTo(cont0);
+      b.lg(fl1).c(495).op(OP_MUL).lg(sl1).op(OP_ADD).ld8(O.sliceFlip).c(2).op(OP_GT_S).brIfTo(cont0);
+      b.lg(tw1).c(495).op(OP_MUL).lg(sl1).op(OP_ADD).ld8(O.sliceTwist).c(2).op(OP_GT_S).brIfTo(cont0);
+      b.gg(G_SPENT).c(2).op(OP_ADD).gs(G_SPENT);
+      b.gg(G_SPENT).gg(G_BUDGET).op(OP_GT_S).if_().op(OP_RETURN).end();
+      b.lg(depth).lg(m0).st8(O.path);
+      b.lg(fl1).c(18).op(OP_MUL).ls(fb1);
+      b.lg(tw1).c(18).op(OP_MUL).ls(tb1);
+      b.lg(sl1).c(18).op(OP_MUL).ls(sb1);
+      b.lg(m0).c(3).op(OP_DIV_U).lt(p).ld8(O.next1Len).ls(nLen1);
+      b.lg(p).c(5).op(OP_SHL).ls(nBase1);
+      b.forRange(j, () => b.c(0), () => b.lg(nLen1), (_blk1, cont1) => {
+        b.lg(nBase1).lg(j).op(OP_ADD).ld8(O.next1).ls(m1);
+        b.lg(sb1).lg(m1).op(OP_ADD).c(1).op(OP_SHL).ld16(O.sliceMove).lt(sl2).ld8(O.can1Slice).op(OP_EQZ).brIfTo(cont1);
+        b.lg(tb1).lg(m1).op(OP_ADD).c(1).op(OP_SHL).ld16(O.twist).lt(tw2).ld8(O.can1Twist).op(OP_EQZ).brIfTo(cont1);
+        b.lg(fb1).lg(m1).op(OP_ADD).c(1).op(OP_SHL).ld16(O.flip).lt(fl2).ld8(O.can1Flip).op(OP_EQZ).brIfTo(cont1);
+        b.lg(depth).c(1).op(OP_ADD).lg(m1).st8(O.path);
+        b.lg(fl2).c(18).op(OP_MUL).ls(fb2);
+        b.lg(tw2).c(18).op(OP_MUL).ls(tb2);
+        b.lg(sl2).c(18).op(OP_MUL).ls(sb2);
+        b.lg(m1).c(3).op(OP_DIV_U).lt(p).ld8(O.next1Len).ls(nLen2);
+        b.lg(p).c(5).op(OP_SHL).ls(nBase2);
+        b.forRange(q, () => b.c(0), () => b.lg(nLen2), () => {
+          b.lg(nBase2).lg(q).op(OP_ADD).ld8(O.next1).ls(m2);
+          b.lg(m2).ld8(O.inM2).op(OP_EQZ)
+            .lg(sb2).lg(m2).op(OP_ADD).c(1).op(OP_SHL).ld16(O.sliceMove).op(OP_EQZ).op(OP_AND)
+            .lg(tb2).lg(m2).op(OP_ADD).c(1).op(OP_SHL).ld16(O.twist).op(OP_EQZ).op(OP_AND)
+            .lg(fb2).lg(m2).op(OP_ADD).c(1).op(OP_SHL).ld16(O.flip).op(OP_EQZ).op(OP_AND).if_();
+          b.lg(depth).c(2).op(OP_ADD).lg(m2).st8(O.path);
+          b.lg(depth).c(3).op(OP_ADD).call(FN_CHECK_LEAF);
+          b.clampGlobalMin(G_VALID_C, () => b.lg(depth).c(2).op(OP_ADD));
+          b.clampGlobalMin(G_VALID_E, () => b.lg(depth).c(2).op(OP_ADD));
+          b.gg(G_SPENT).gg(G_BUDGET).op(OP_GT_S).gg(G_D).gg(G_BEST).op(OP_GE_S).op(OP_OR).if_();
+          b.clampGlobalMin(G_VALID_C, () => b.lg(depth));
+          b.clampGlobalMin(G_VALID_E, () => b.lg(depth));
+          b.op(OP_RETURN).end();
+          b.end();
+        });
+        b.clampGlobalMin(G_VALID_C, () => b.lg(depth).c(1).op(OP_ADD));
+        b.clampGlobalMin(G_VALID_E, () => b.lg(depth).c(1).op(OP_ADD));
+      });
+      b.clampGlobalMin(G_VALID_C, () => b.lg(depth));
+      b.clampGlobalMin(G_VALID_E, () => b.lg(depth));
+    });
+    b.op(OP_RETURN);
+    b.else_();
+    b.lg(togo).c(2).op(OP_EQ).if_();
+    b.forRange(i, () => b.c(0), () => b.lg(nLen), (_blk0, cont0) => {
+      b.lg(nBase).lg(i).op(OP_ADD).ld8(O.next1).ls(m1);
+      b.lg(sb).lg(m1).op(OP_ADD).c(1).op(OP_SHL).ld16(O.sliceMove).lt(sl1).ld8(O.can1Slice).op(OP_EQZ).brIfTo(cont0);
+      b.lg(tb).lg(m1).op(OP_ADD).c(1).op(OP_SHL).ld16(O.twist).lt(tw1).ld8(O.can1Twist).op(OP_EQZ).brIfTo(cont0);
+      b.lg(fb).lg(m1).op(OP_ADD).c(1).op(OP_SHL).ld16(O.flip).lt(fl1).ld8(O.can1Flip).op(OP_EQZ).brIfTo(cont0);
+      b.lg(depth).lg(m1).st8(O.path);
+      b.lg(fl1).c(18).op(OP_MUL).ls(fb1);
+      b.lg(tw1).c(18).op(OP_MUL).ls(tb1);
+      b.lg(sl1).c(18).op(OP_MUL).ls(sb1);
+      b.lg(m1).c(3).op(OP_DIV_U).lt(p).ld8(O.next1Len).ls(nLen1);
+      b.lg(p).c(5).op(OP_SHL).ls(nBase1);
+      b.forRange(j, () => b.c(0), () => b.lg(nLen1), () => {
+        b.lg(nBase1).lg(j).op(OP_ADD).ld8(O.next1).ls(m2);
+        b.lg(m2).ld8(O.inM2).op(OP_EQZ)
+          .lg(sb1).lg(m2).op(OP_ADD).c(1).op(OP_SHL).ld16(O.sliceMove).op(OP_EQZ).op(OP_AND)
+          .lg(tb1).lg(m2).op(OP_ADD).c(1).op(OP_SHL).ld16(O.twist).op(OP_EQZ).op(OP_AND)
+          .lg(fb1).lg(m2).op(OP_ADD).c(1).op(OP_SHL).ld16(O.flip).op(OP_EQZ).op(OP_AND).if_();
+        b.lg(depth).c(1).op(OP_ADD).lg(m2).st8(O.path);
+        b.lg(depth).c(2).op(OP_ADD).call(FN_CHECK_LEAF);
+        b.clampGlobalMin(G_VALID_C, () => b.lg(depth).c(1).op(OP_ADD));
+        b.clampGlobalMin(G_VALID_E, () => b.lg(depth).c(1).op(OP_ADD));
+        b.gg(G_SPENT).gg(G_BUDGET).op(OP_GT_S).gg(G_D).gg(G_BEST).op(OP_GE_S).op(OP_OR).if_();
+        b.clampGlobalMin(G_VALID_C, () => b.lg(depth));
+        b.clampGlobalMin(G_VALID_E, () => b.lg(depth));
+        b.op(OP_RETURN).end();
+        b.end();
+      });
+      b.clampGlobalMin(G_VALID_C, () => b.lg(depth));
+      b.clampGlobalMin(G_VALID_E, () => b.lg(depth));
+    });
+    b.op(OP_RETURN);
+    b.end();
+    b.end();
+
+    b.lg(togo).c(1).op(OP_SUB).ls(ntogo);
+    b.lg(ntogo).c(7).op(OP_GE_S).lg(ntogo).c(8).op(OP_LE_S).op(OP_AND).if_();
+    b.lg(depth).c(18).op(OP_MUL).ls(baseIdx);
+    b.forRange(i, () => b.c(0), () => b.lg(nLen), () => {
+      b.lg(nBase).lg(i).op(OP_ADD).ld8(O.next1).ls(m);
+      b.lg(fb).lg(m).op(OP_ADD).c(1).op(OP_SHL).ld16(O.flip).ls(fl1);
+      b.lg(tb).lg(m).op(OP_ADD).c(1).op(OP_SHL).ld16(O.twist).ls(tw1);
+      b.lg(sb).lg(m).op(OP_ADD).c(1).op(OP_SHL).ld16(O.sliceMove).ls(sl1);
+      b.lg(baseIdx).lg(i).op(OP_ADD).ls(idx);
+      b.lg(idx).lg(m).st8(O.mlpM);
+      b.lg(idx).c(1).op(OP_SHL).lg(fl1).st16(O.mlpFl);
+      b.lg(idx).c(1).op(OP_SHL).lg(tw1).st16(O.mlpTw);
+      b.lg(idx).c(1).op(OP_SHL).lg(sl1).st16(O.mlpSl);
+      b.lg(fl1).c(495).op(OP_MUL).lg(sl1).op(OP_ADD).c(2).op(OP_SHL).ld32(O.flipSliceToSym).ls(fsInfo);
+      b.lg(idx).c(2).op(OP_SHL)
+        .lg(fsInfo).c(4).op(OP_SHR_U).c(2187).op(OP_MUL)
+        .lg(tw1).c(4).op(OP_SHL).lg(fsInfo).c(15).op(OP_AND).op(OP_OR).c(1).op(OP_SHL).ld16(O.twistConj).op(OP_ADD)
+        .st32(O.mlpP);
+    });
+    b.c(0).ls(survMask);
+    b.lg(ntogo).c(6).op(OP_SUB).ls(thresh);
+    b.forRange(i, () => b.c(0), () => b.lg(nLen), () => {
+      b.lg(baseIdx).lg(i).op(OP_ADD).c(2).op(OP_SHL).ld32(O.mlpP).ls(p);
+      b.lg(p).c(2).op(OP_SHR_U).ld8(O.ex2).lg(p).c(3).op(OP_AND).c(1).op(OP_SHL).op(OP_SHR_U).c(3).op(OP_AND)
+        .lg(thresh).op(OP_LE_S).if_();
+      b.lg(survMask).c(1).lg(i).op(OP_SHL).op(OP_OR).ls(survMask);
+      b.end();
+    });
+    b.whileLoop(() => { b.lg(survMask); }, () => {
+      b.lg(survMask).op(OP_CTZ).ls(i);
+      b.lg(survMask).lg(survMask).c(1).op(OP_SUB).op(OP_AND).ls(survMask);
+      b.lg(baseIdx).lg(i).op(OP_ADD).ls(idx);
+      b.lg(idx).ld8(O.mlpM).ls(m);
+      b.lg(idx).c(1).op(OP_SHL).ld16(O.mlpFl).ls(fl1);
+      b.lg(idx).c(1).op(OP_SHL).ld16(O.mlpTw).ls(tw1);
+      b.lg(idx).c(1).op(OP_SHL).ld16(O.mlpSl).ls(sl1);
+      b.lg(depth).lg(m).st8(O.path);
+      b.lg(depth).c(1).op(OP_ADD).lg(ntogo).lg(fl1).lg(tw1).lg(sl1).lg(m).c(3).op(OP_DIV_U).call(FN_P1);
+      b.clampGlobalMin(G_VALID_C, () => b.lg(depth));
+      b.clampGlobalMin(G_VALID_E, () => b.lg(depth));
+      b.gg(G_SPENT).gg(G_BUDGET).op(OP_GT_S).gg(G_D).gg(G_BEST).op(OP_GE_S).op(OP_OR).if_().op(OP_RETURN).end();
+    });
+    b.op(OP_RETURN);
+    b.end();
+
+    b.forRange(i, () => b.c(0), () => b.lg(nLen), (_blk, cont) => {
+      b.lg(nBase).lg(i).op(OP_ADD).ld8(O.next1).ls(m);
+      b.lg(fb).lg(m).op(OP_ADD).c(1).op(OP_SHL).ld16(O.flip).ls(fl1);
+      b.lg(sb).lg(m).op(OP_ADD).c(1).op(OP_SHL).ld16(O.sliceMove).ls(sl1);
+      b.lg(ntogo).c(6).op(OP_LE_S).lg(ntogo).c(9).op(OP_GE_S).op(OP_OR).if_();
+      b.lg(fl1).c(495).op(OP_MUL).lg(sl1).op(OP_ADD).ld8(O.sliceFlip).lg(ntogo).op(OP_GT_S).brIfTo(cont);
+      b.lg(tb).lg(m).op(OP_ADD).c(1).op(OP_SHL).ld16(O.twist).ls(tw1);
+      b.lg(tw1).c(495).op(OP_MUL).lg(sl1).op(OP_ADD).ld8(O.sliceTwist).lg(ntogo).op(OP_GT_S).brIfTo(cont);
+      b.lg(tw1).c(2).op(OP_SHL).ld32(O.twistToSym).ls(ts);
+      b.lg(ts).c(4).op(OP_SHR_U).c(11).op(OP_SHL)
+        .lg(fl1).c(4).op(OP_SHL).lg(ts).c(15).op(OP_AND).op(OP_OR).c(1).op(OP_SHL).ld16(O.flipConj).op(OP_OR)
+        .ld8(O.twistFlipPrun).lg(ntogo).op(OP_GT_S).brIfTo(cont);
+      b.else_();
+      b.lg(tb).lg(m).op(OP_ADD).c(1).op(OP_SHL).ld16(O.twist).ls(tw1);
+      b.end();
+      b.lg(ntogo).c(6).op(OP_EQ).if_();
+      b.lg(fl1).c(495).op(OP_MUL).lg(sl1).op(OP_ADD).c(2).op(OP_SHL).ld32(O.flipSliceToSym).ls(fsInfo);
+      b.lg(fsInfo).c(4).op(OP_SHR_U).c(2187).op(OP_MUL)
+        .lg(tw1).c(4).op(OP_SHL).lg(fsInfo).c(15).op(OP_AND).op(OP_OR).c(1).op(OP_SHL).ld16(O.twistConj).op(OP_ADD).ls(p);
+      b.lg(p).c(2).op(OP_SHR_U).ld8(O.ex2).lg(p).c(3).op(OP_AND).c(1).op(OP_SHL).op(OP_SHR_U).c(3).op(OP_AND).if_().brTo(cont).end();
+      b.end();
+      b.lg(depth).lg(m).st8(O.path);
+      b.lg(depth).c(1).op(OP_ADD).lg(ntogo).lg(fl1).lg(tw1).lg(sl1).lg(m).c(3).op(OP_DIV_U).call(FN_P1);
+      b.clampGlobalMin(G_VALID_C, () => b.lg(depth));
+      b.clampGlobalMin(G_VALID_E, () => b.lg(depth));
+      b.gg(G_SPENT).gg(G_BUDGET).op(OP_GT_S).gg(G_D).gg(G_BEST).op(OP_GE_S).op(OP_OR).if_().op(OP_RETURN).end();
+    });
+    void code;
+  });
+
+  const FN_EVAL_STATE = regFn(null, 2, false, (b) => {
+    const [ccOff, eeOff] = [0, 1];
+    const i = b.local(), tw = b.local(), fl = b.local(), mask = b.local(), v = b.local(), o = b.local();
+    const sl = b.local(), d1 = b.local(), ts = b.local(), fsInfo = b.local(), p = b.local();
+    const m = b.local(), fb = b.local(), tb = b.local(), sb = b.local();
+
+    b.gg(G_SPENT).c(1).op(OP_ADD).gs(G_SPENT);
+    b.gg(G_SPENT).gg(G_BUDGET).op(OP_GT_S).if_().op(OP_RETURN).end();
+
+    b.c(0).ls(tw);
+    for (let j = 0; j < 7; j++) {
+      b.lg(tw).c(3).op(OP_MUL).lg(ccOff).c(j).op(OP_ADD).ld8(0).c(3).op(OP_SHR_U).op(OP_ADD).ls(tw);
+    }
+    b.c(0).ls(fl).c(0).ls(mask);
+    for (let j = 0; j < 11; j++) {
+      b.lg(eeOff).c(j).op(OP_ADD).ld8(0).ls(v);
+      b.c(0).ls(o);
+      b.lg(v).c(12).op(OP_GE_S).if_().lg(v).c(12).op(OP_SUB).ls(v).c(1).ls(o).end();
+      b.lg(fl).c(1).op(OP_SHL).lg(o).op(OP_OR).ls(fl);
+      b.lg(v).c(8).op(OP_GE_S).if_().lg(mask).c(1 << j).op(OP_OR).ls(mask).end();
+    }
+    b.lg(eeOff).c(11).op(OP_ADD).ld8(0).ls(v);
+    b.lg(v).c(12).op(OP_GE_S).if_().lg(v).c(12).op(OP_SUB).ls(v).end();
+    b.lg(v).c(8).op(OP_GE_S).if_().lg(mask).c(1 << 11).op(OP_OR).ls(mask).end();
+    b.lg(mask).c(1).op(OP_SHL).ld16(O.mask12ToSlice).ls(sl);
+
+    b.gg(G_D1).ls(d1);
+    b.lg(d1).c(6).op(OP_LE_S).lg(d1).c(9).op(OP_GE_S).op(OP_OR).if_();
+    b.lg(fl).c(495).op(OP_MUL).lg(sl).op(OP_ADD).ld8(O.sliceFlip).lg(d1).op(OP_GT_S).if_().op(OP_RETURN).end();
+    b.lg(tw).c(495).op(OP_MUL).lg(sl).op(OP_ADD).ld8(O.sliceTwist).lg(d1).op(OP_GT_S).if_().op(OP_RETURN).end();
+    b.lg(tw).c(2).op(OP_SHL).ld32(O.twistToSym).ls(ts);
+    b.lg(ts).c(4).op(OP_SHR_U).c(11).op(OP_SHL)
+      .lg(fl).c(4).op(OP_SHL).lg(ts).c(15).op(OP_AND).op(OP_OR).c(1).op(OP_SHL).ld16(O.flipConj).op(OP_OR)
+      .ld8(O.twistFlipPrun).lg(d1).op(OP_GT_S).if_().op(OP_RETURN).end();
+    b.end();
+    b.lg(d1).c(6).op(OP_GE_S).lg(d1).c(8).op(OP_LE_S).op(OP_AND).if_();
+    b.lg(fl).c(495).op(OP_MUL).lg(sl).op(OP_ADD).c(2).op(OP_SHL).ld32(O.flipSliceToSym).ls(fsInfo);
+    b.lg(fsInfo).c(4).op(OP_SHR_U).c(2187).op(OP_MUL)
+      .lg(tw).c(4).op(OP_SHL).lg(fsInfo).c(15).op(OP_AND).op(OP_OR).c(1).op(OP_SHL).ld16(O.twistConj).op(OP_ADD).ls(p);
+    b.lg(p).c(2).op(OP_SHR_U).ld8(O.ex2).lg(p).c(3).op(OP_AND).c(1).op(OP_SHL).op(OP_SHR_U).c(3).op(OP_AND).c(6).op(OP_ADD).lg(d1).op(OP_GT_S).if_().op(OP_RETURN).end();
+    b.end();
+
+    b.lg(ccOff).gs(G_CUR_CC).lg(eeOff).gs(G_CUR_EE);
+    b.c(-1).gs(G_VALID_C).c(-1).gs(G_VALID_E);
+    b.lg(d1).op(OP_EQZ).if_().c(0).call(FN_CHECK_LEAF).op(OP_RETURN).end();
+    b.lg(d1).c(1).op(OP_EQ).if_();
+    b.lg(fl).c(18).op(OP_MUL).ls(fb).lg(tw).c(18).op(OP_MUL).ls(tb).lg(sl).c(18).op(OP_MUL).ls(sb);
+    b.forRange(i, () => b.c(0), () => b.c(18), () => {
+      b.lg(i).ld8(O.inM2).op(OP_EQZ)
+        .lg(sb).lg(i).op(OP_ADD).c(1).op(OP_SHL).ld16(O.sliceMove).op(OP_EQZ).op(OP_AND)
+        .lg(tb).lg(i).op(OP_ADD).c(1).op(OP_SHL).ld16(O.twist).op(OP_EQZ).op(OP_AND)
+        .lg(fb).lg(i).op(OP_ADD).c(1).op(OP_SHL).ld16(O.flip).op(OP_EQZ).op(OP_AND).if_();
+      b.c(0).lg(i).st8(O.path);
+      b.clampGlobalMin(G_VALID_C, () => b.c(0));
+      b.clampGlobalMin(G_VALID_E, () => b.c(0));
+      b.c(1).call(FN_CHECK_LEAF);
+      b.gg(G_SPENT).gg(G_BUDGET).op(OP_GT_S).gg(G_D).gg(G_BEST).op(OP_GE_S).op(OP_OR).if_().op(OP_RETURN).end();
+      b.end();
+    });
+    b.op(OP_RETURN).end();
+    b.c(0).lg(d1).lg(fl).lg(tw).lg(sl).c(6).call(FN_P1);
+    void m;
+  });
+
+  const FN_GEN_SUFFIX = regFn(null, 4, false, (b) => {
+    const [pos, srcC, srcE, nf] = [0, 1, 2, 3];
+    const k = b.local(), sfxIdx = b.local(), isLast = b.local(), dstC = b.local(), dstE = b.local();
+    const len = b.local(), listOff = b.local(), i = b.local(), m = b.local(), lc = b.local();
+
+    b.gg(G_SPENT).gg(G_BUDGET).op(OP_GT_S).gg(G_D).gg(G_BEST).op(OP_GE_S).op(OP_OR).if_().op(OP_RETURN).end();
+    b.gg(G_K).ls(k);
+    b.lg(k).c(1).op(OP_SUB).lg(pos).op(OP_SUB).ls(sfxIdx);
+    b.lg(pos).lg(k).c(1).op(OP_SUB).op(OP_EQ).ls(isLast);
+    b.lg(pos).c(1).op(OP_ADD).c(8).op(OP_MUL).c(O.stC).op(OP_ADD).ls(dstC);
+    b.lg(pos).c(1).op(OP_ADD).c(12).op(OP_MUL).c(O.stE).op(OP_ADD).ls(dstE);
+    b.lg(isLast).if_();
+    b.lg(nf).ld8(O.next1RevNG1Len).ls(len);
+    b.c(O.next1RevNG1).lg(nf).c(4).op(OP_SHL).op(OP_ADD).ls(listOff);
+    b.else_();
+    b.lg(nf).ld8(O.next1RevLen).ls(len);
+    b.c(O.next1Rev).lg(nf).c(5).op(OP_SHL).op(OP_ADD).ls(listOff);
+    b.end();
+
+    b.forRange(i, () => b.c(0), () => b.lg(len), () => {
+      b.lg(listOff).lg(i).op(OP_ADD).ld8(0).ls(m);
+      b.lg(sfxIdx).lg(m).st8(O.sfx);
+      b.lg(m).c(24).op(OP_MUL).ls(lc);
+      for (let j = 0; j < 8; j++) {
+        b.lg(dstC).c(j).op(OP_ADD).lg(lc).lg(srcC).c(j).op(OP_ADD).ld8(0).op(OP_ADD).ld8(O.leftC).st8(0);
+      }
+      for (let j = 0; j < 12; j++) {
+        b.lg(dstE).c(j).op(OP_ADD).lg(lc).lg(srcE).c(j).op(OP_ADD).ld8(0).op(OP_ADD).ld8(O.leftE).st8(0);
+      }
+      b.lg(isLast).if_();
+      b.lg(dstC).lg(dstE).call(FN_EVAL_STATE);
+      b.else_();
+      b.lg(pos).c(1).op(OP_ADD).lg(dstC).lg(dstE).lg(m).c(3).op(OP_DIV_U).call(FN_GEN_SUFFIX);
+      b.end();
+      b.gg(G_SPENT).gg(G_BUDGET).op(OP_GT_S).gg(G_D).gg(G_BEST).op(OP_GE_S).op(OP_OR).if_().op(OP_RETURN).end();
+    });
+  });
+
+  regFn('runTask', 6, true, (b) => {
+    const [fIdx, D, k, d1, bestLen, budget] = [0, 1, 2, 3, 4, 5];
+    const c0 = b.local(), e0 = b.local();
+    b.lg(D).lg(bestLen).op(OP_GE_S).if_().c(0).op(OP_RETURN).end();
+    b.c(0).gs(G_SPENT).lg(budget).gs(G_BUDGET).lg(bestLen).gs(G_BEST).lg(D).gs(G_D).lg(k).gs(G_K).lg(d1).gs(G_D1);
+    b.c(O.baseC).lg(fIdx).c(8).op(OP_MUL).op(OP_ADD).ls(c0);
+    b.c(O.baseE).lg(fIdx).c(12).op(OP_MUL).op(OP_ADD).ls(e0);
+    b.lg(k).op(OP_EQZ).if_();
+    b.lg(c0).lg(e0).call(FN_EVAL_STATE);
+    b.else_();
+    b.c(0).lg(c0).lg(e0).c(6).call(FN_GEN_SUFFIX);
+    b.end();
+    b.gg(G_SPENT).lg(budget).op(OP_LE_S).if_(0x7f).gg(G_SPENT).else_().lg(budget).end();
+  });
+
+  // Serialize WASM module binary
+  const ulebArr = (v: number): number[] => { const a: number[] = []; uleb(v, a); return a; };
+  const strArr = (s: string): number[] => [...ulebArr(s.length), ...Array.from(s, (ch) => ch.charCodeAt(0))];
+  const sec = (id: number, body: number[]): number[] => [id, ...ulebArr(body.length), ...body];
+
+  const typeBody: number[] = [...ulebArr(types.length)];
+  for (const t of types) {
+    typeBody.push(0x60, ...ulebArr(t.nP), ...Array(t.nP).fill(0x7f), ...(t.hasRet ? [1, 0x7f] : [0]));
+  }
+  const impBody: number[] = [
+    2,
+    ...strArr('env'), ...strArr('mem'), 0x02, 0x00, ...ulebArr(WASM_PAGES),
+    ...strArr('env'), ...strArr('onHit'), 0x00, 0x00,
+  ];
+  const fnBody: number[] = [...ulebArr(fns.length), ...fns.map((f) => f.typeIdx)];
+  const globBody: number[] = [...ulebArr(N_GLOBALS)];
+  for (let i = 0; i < N_GLOBALS; i++) globBody.push(0x7f, 0x01, 0x41, 0x00, 0x0b);
+  const exports = fns.filter((f) => f.name !== null);
+  const expBody: number[] = [...ulebArr(exports.length)];
+  for (const f of exports) expBody.push(...strArr(f.name!), 0x00, ...ulebArr(f.idx));
+  const codeBody: number[] = [...ulebArr(fns.length)];
+  for (const f of fns) {
+    const b = new FnB(f.nParams, 0);
+    f.builder(b);
+    if (b.stack.length !== 0) throw new Error('WASM unbalanced control stack in fn ' + (f.name ?? f.idx));
+    const nLoc = b.nextLocal - f.nParams;
+    const body = [...(nLoc > 0 ? [1, ...ulebArr(nLoc), 0x7f] : [0]), ...b.code, OP_END];
+    codeBody.push(...ulebArr(body.length), ...body);
+  }
+
+  const wasmBytes = Uint8Array.from([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...sec(1, typeBody),
+    ...sec(2, impBody),
+    ...sec(3, fnBody),
+    ...sec(6, globBody),
+    ...sec(7, expBody),
+    ...sec(10, codeBody),
+  ]);
+  const mod = new WebAssembly.Module(wasmBytes);
+  const inst = new WebAssembly.Instance(mod, { env: { mem, onHit } });
+  return inst.exports as unknown as WasmEngine;
+}
+
+export let wasmEngine!: WasmEngine;
+let hitCallback: (d1: number, cp: number, ep: number, mp: number, extraM: number) => number = () => 22;
+
+function g1LookupDist(cp: number, ep: number, mp: number): number {
+  return wasmEngine.g1Lookup(cp, ep, mp);
 }
 
 export function g1Lookup(cp: number, ep: number, mp: number): { dist: number; prevM2: number; symTotal: number } | null {
-  const cs = T.cpermToSym[cp];
-  const cCls = cs >> 4;
-  const cSym = cs & 15;
-  let epC = T.epermConj[ep * 16 + cSym];
-  let mpC = T.mpermConj[mp * 16 + cSym];
-  let symTotal = cSym;
-  const ss = T.cpermSelfSym[cCls];
-  if (ss !== 1) {
-    let bestPair = (epC << 5) | mpC;
-    for (let s = 1; s < 16; s++) {
-      if (((ss >> s) & 1) === 0) continue;
-      const es = T.epermConj[epC * 16 + s];
-      const ms = T.mpermConj[mpC * 16 + s];
-      const pair = (es << 5) | ms;
-      if (pair < bestPair) {
-        bestPair = pair;
-        symTotal = symMult[s * 16 + cSym];
-      }
-    }
-    epC = bestPair >> 5;
-    mpC = bestPair & 31;
-  }
-  const k1 = ((cCls << 16) | epC) >>> 0;
-  let h = (Math.imul(k1 ^ (mpC << 23), 0x9e3779b1) >>> (32 - G1_HASH_BITS)) & G1_HASH_MASK;
-  for (;;) {
-    const val = T.g1Val[h];
-    if (val === 0) return null;
-    if (T.g1Key1[h] === k1 && (val >> 8) === mpC) {
-      return { dist: (val & 15) - 1, prevM2: (val >> 4) & 15, symTotal };
-    }
-    h = (h + 1) & G1_HASH_MASK;
-  }
-}
-
-// Fast inline lookup returning dist (-1 if not found) with zero object allocations
-function g1LookupDist(cp: number, ep: number, mp: number): number {
-  const cs = T.cpermToSym[cp];
-  const cCls = cs >> 4;
-  const cSym = cs & 15;
-  let epC = T.epermConj[ep * 16 + cSym];
-  let mpC = T.mpermConj[mp * 16 + cSym];
-  const ss = T.cpermSelfSym[cCls];
-  if (ss !== 1) {
-    let bestPair = (epC << 5) | mpC;
-    for (let s = 1; s < 16; s++) {
-      if (((ss >> s) & 1) === 0) continue;
-      const pair = (T.epermConj[epC * 16 + s] << 5) | T.mpermConj[mpC * 16 + s];
-      if (pair < bestPair) bestPair = pair;
-    }
-    epC = bestPair >> 5;
-    mpC = bestPair & 31;
-  }
-  const k1 = ((cCls << 16) | epC) >>> 0;
-  let h = (Math.imul(k1 ^ (mpC << 23), 0x9e3779b1) >>> (32 - G1_HASH_BITS)) & G1_HASH_MASK;
-  for (;;) {
-    const val = T.g1Val[h];
-    if (val === 0) return -1;
-    if (T.g1Key1[h] === k1 && (val >> 8) === mpC) return (val & 15) - 1;
-    h = (h + 1) & G1_HASH_MASK;
-  }
+  const d = wasmEngine.g1Lookup(cp, ep, mp);
+  return d < 0 ? null : { dist: d, prevM2: 0, symTotal: 0 };
 }
 
 export function g1Reconstruct(cp0: number, ep0: number, mp0: number): number[] {
   const out: number[] = [];
-  let cp = cp0;
-  let ep = ep0;
-  let mp = mp0;
-  for (let step = 0; step < G1_DEPTH; step++) {
-    if (cp === 0 && ep === 0 && mp === 0) break;
-    const hit = g1Lookup(cp, ep, mp);
-    if (hit === null) throw new Error('g1Reconstruct missed state in table');
-    const origM2 = moveConj2[hit.prevM2 * 16 + symInv[hit.symTotal]];
-    const m = MOVES2[origM2];
-    out.push(m);
-    cp = T.cpermMove18[cp * 18 + m];
-    ep = T.epermMove10[ep * 10 + origM2];
-    mp = T.mpermMove10[mp * 10 + origM2];
-  }
-  return out;
-}
-
-function buildG1HashTable(): void {
-  T.g1Key1 = new Uint32Array(G1_HASH_SIZE);
-  T.g1Val = new Uint16Array(G1_HASH_SIZE);
-  const maxQ = 80_000;
-  const qKey1 = new Uint32Array(maxQ);
-  const qMp = new Uint8Array(maxQ);
-  const qDist = new Uint8Array(maxQ);
-  let head = 0, tail = 0;
-
-  g1HashInsert(0, 0, 0, 0);
-  qKey1[tail] = 0;
-  qMp[tail] = 0;
-  qDist[tail] = 0;
-  tail++;
-
-  while (head < tail) {
-    const k1 = qKey1[head];
-    const mp = qMp[head];
-    const d = qDist[head];
-    head++;
-    if (d >= G1_DEPTH) continue;
-
-    const cCls = k1 >>> 16;
-    const ep = k1 & 0xffff;
-    const cpRaw = T.cpermSymToRaw[cCls];
-
+  let cp = cp0, ep = ep0, mp = mp0;
+  let d = g1LookupDist(cp, ep, mp);
+  if (d < 0) throw new Error('g1Reconstruct missed state in table');
+  while (d > 0) {
+    let stepped = false;
     for (let m2 = 0; m2 < 10; m2++) {
       const m = MOVES2[m2];
-      const ncp = T.cpermMove18[cpRaw * 18 + m];
+      const ncp = T.cpermMove18[cp * 18 + m];
       const nep = T.epermMove10[ep * 10 + m2];
       const nmp = T.mpermMove10[mp * 10 + m2];
-      const [nk1, , nmpC, symZ] = g1Canon(ncp, nep, nmp);
-      const backM2 = moveConj2[invMove2[m2] * 16 + symZ];
-      if (g1HashInsert(nk1, nmpC, backM2, d + 1)) {
-        if (d + 1 < G1_DEPTH) {
-          qKey1[tail] = nk1;
-          qMp[tail] = nmpC;
-          qDist[tail] = d + 1;
-          tail++;
-        }
+      if (g1LookupDist(ncp, nep, nmp) === d - 1) {
+        out.push(m);
+        cp = ncp;
+        ep = nep;
+        mp = nmp;
+        d--;
+        stepped = true;
+        break;
       }
     }
+    if (!stepped) throw new Error('g1Reconstruct stalled at d=' + d);
   }
-}
-
-function buildExactP1Table(): void {
-  const sliceConj = new Uint16Array(N_SLICE1 * 16);
-  const sliceFlipMask = new Uint16Array(N_SLICE1 * 16);
-  const tmpC = new Cube();
-  const tmpD = new Cube();
-  for (let sl = 0; sl < N_SLICE1; sl++) {
-    COORD.FRtoBR.set(tmpC, sl * 24);
-    let e = 0;
-    for (let i = 0; i < 12; i++) if (tmpC.ep[i] === -1) tmpC.ep[i] = e++;
-    tmpC.eo.fill(0);
-    for (let s = 0; s < 16; s++) {
-      conjCubeCubie(tmpC, s, tmpD);
-      sliceConj[sl * 16 + s] = (COORD.FRtoBR.get(tmpD) / 24) | 0;
-      sliceFlipMask[sl * 16 + s] = COORD.flip.get(tmpD);
-    }
-  }
-
-  T.flipSliceToSym = new Int32Array(N_FLIPSLICE).fill(-1);
-  T.flipSliceSymToRaw = new Int32Array(N_FLIPSLICE_SYM);
-  T.flipSliceSelfSym = new Uint16Array(N_FLIPSLICE_SYM);
-
-  let clsCount = 0;
-  for (let fs = 0; fs < N_FLIPSLICE; fs++) {
-    if (T.flipSliceToSym[fs] !== -1) continue;
-    const flip = (fs / N_SLICE1) | 0;
-    const sl = fs % N_SLICE1;
-    const cls = clsCount++;
-    T.flipSliceSymToRaw[cls] = fs;
-    let mask = 0;
-    for (let s = 0; s < 16; s++) {
-      const nf = T.flipConj[flip * 16 + s] ^ sliceFlipMask[sl * 16 + s];
-      const nsl = sliceConj[sl * 16 + s];
-      const nfs = nf * N_SLICE1 + nsl;
-      if (nfs === fs) mask |= 1 << s;
-      if (T.flipSliceToSym[nfs] === -1) T.flipSliceToSym[nfs] = (cls << 4) | symInv[s];
-    }
-    T.flipSliceSelfSym[cls] = mask;
-  }
-  if (clsCount !== N_FLIPSLICE_SYM) throw new Error('FlipSliceSym count mismatch: ' + clsCount);
-
-  const totalStates = N_FLIPSLICE_SYM * N_TWIST;
-  T.exactP1 = new Uint8Array(Math.ceil(totalStates / 2)).fill((EXACT_P1_UNKNOWN << 4) | EXACT_P1_UNKNOWN);
-
-  const setNibble = (p: number, val: number): void => {
-    const idx = p >> 1;
-    if ((p & 1) === 0) T.exactP1[idx] = (T.exactP1[idx] & 0xf0) | val;
-    else T.exactP1[idx] = (T.exactP1[idx] & 0x0f) | (val << 4);
-  };
-  const getNibble = (p: number): number => {
-    const b = T.exactP1[p >> 1];
-    return (p & 1) === 0 ? b & 0x0f : b >> 4;
-  };
-
-  // BFS expanding depths 0..EXACT_P1_EXPAND (marking 0..EXACT_P1_EXPAND+1)
-  const qMax = 4_500_000;
-  let q = new Int32Array(qMax);
-  let qHead = 0;
-  let qTail = 0;
-  setNibble(0, 0);
-  q[qTail++] = 0;
-
-  let currentDepth = 0;
-  let depthEnd = 1;
-
-  while (qHead < qTail && currentDepth <= EXACT_P1_EXPAND) {
-    const nextDepth = currentDepth + 1;
-    const pushChildren = nextDepth <= EXACT_P1_EXPAND;
-    while (qHead < depthEnd) {
-      const state = q[qHead++];
-      const fsCls = (state / N_TWIST) | 0;
-      const tw = state % N_TWIST;
-      const fsRaw = T.flipSliceSymToRaw[fsCls];
-      const fl = (fsRaw / N_SLICE1) | 0;
-      const sl = fsRaw % N_SLICE1;
-
-      for (let m = 0; m < 18; m++) {
-        const nfl = T.flip[fl * 18 + m];
-        const nsl = T.sliceMove[sl * 18 + m];
-        const ntw = T.twist[tw * 18 + m];
-        const fsInfo = T.flipSliceToSym[nfl * N_SLICE1 + nsl];
-        const nCls = fsInfo >> 4;
-        const sym = fsInfo & 15;
-        const twCanon = T.twistConj[ntw * 16 + sym];
-        const ss = T.flipSliceSelfSym[nCls];
-        const base = nCls * N_TWIST;
-        if (ss === 1) {
-          const np = base + twCanon;
-          if (getNibble(np) === EXACT_P1_UNKNOWN) {
-            setNibble(np, nextDepth);
-            if (pushChildren) {
-              if (qTail >= qMax) throw new Error('exactP1 BFS queue overflow');
-              q[qTail++] = np;
-            }
-          }
-        } else {
-          for (let s = 0; s < 16; s++) {
-            if (((ss >> s) & 1) === 0) continue;
-            const np = base + T.twistConj[twCanon * 16 + s];
-            if (getNibble(np) === EXACT_P1_UNKNOWN) {
-              setNibble(np, nextDepth);
-              if (pushChildren) {
-                if (qTail >= qMax) throw new Error('exactP1 BFS queue overflow');
-                q[qTail++] = np;
-              }
-            }
-          }
-        }
-      }
-    }
-    currentDepth = nextDepth;
-    depthEnd = qTail;
-  }
-  q = new Int32Array(0);
-  void q;
+  return out;
 }
 
 export function initTables(): void {
   if (T.ready) return;
 
-  T.twist = buildMoveTable18U16(true, 'twist', N_TWIST);
-  T.flip = buildMoveTable18U16(false, 'flip', N_FLIP);
-  T.FRtoBR = buildMoveTable18U16(false, 'FRtoBR', N_FRtoBR);
-  T.sliceMove = new Uint16Array(N_SLICE1 * 18);
+  const mem = new WebAssembly.Memory({ initial: WASM_PAGES, maximum: WASM_PAGES });
+  const buf = mem.buffer;
+  T.mem = mem;
+
+  T.twist = buildMoveTable18U16(true, 'twist', N_TWIST, new Uint16Array(buf, O.twist, N_TWIST * 18));
+  T.flip = buildMoveTable18U16(false, 'flip', N_FLIP, new Uint16Array(buf, O.flip, N_FLIP * 18));
+  T.FRtoBR = buildMoveTable18U16(false, 'FRtoBR', N_FRtoBR, new Uint16Array(buf, O.FRtoBR, N_FRtoBR * 18));
+  T.sliceMove = new Uint16Array(buf, O.sliceMove, N_SLICE1 * 18);
   for (let s = 0; s < N_SLICE1; s++) {
     const base = s * 24 * 18;
     for (let m = 0; m < 18; m++) T.sliceMove[s * 18 + m] = (T.FRtoBR[base + m] / 24) | 0;
   }
 
-  T.URtoUL = buildMoveTable18U16(false, 'URtoUL', N_URtoUL);
-  T.UBtoDF = buildMoveTable18U16(false, 'UBtoDF', N_UBtoDF);
-  T.DLtoDB = buildMoveTable18U16(false, 'DLtoDB', N_DLtoDB);
-  T.merge = new Int32Array(336 * 336);
+  T.URtoUL = buildMoveTable18U16(false, 'URtoUL', N_URtoUL, new Uint16Array(buf, O.URtoUL, N_URtoUL * 18));
+  T.UBtoDF = buildMoveTable18U16(false, 'UBtoDF', N_UBtoDF, new Uint16Array(buf, O.UBtoDF, N_UBtoDF * 18));
+  T.DLtoDB = buildMoveTable18U16(false, 'DLtoDB', N_DLtoDB, new Uint16Array(buf, O.DLtoDB, N_DLtoDB * 18));
+  T.merge = new Int32Array(buf, O.merge, 336 * 336);
   const a = new Cube();
   const b = new Cube();
   for (let x = 0; x < 336; x++) {
@@ -1337,7 +1959,7 @@ export function initTables(): void {
       T.merge[x * 336 + y] = v === -1 ? -1 : COORD.URtoDF.get(b);
     }
   }
-  T.dlToDbBit = new Uint8Array(56);
+  T.dlToDbBit = new Uint8Array(buf, O.dlToDbBit, 56);
   for (let idx = 0; idx < 56; idx++) {
     COORD.DLtoDB.set(a, idx);
     let p6 = -1, p7 = -1;
@@ -1347,7 +1969,7 @@ export function initTables(): void {
     }
     T.dlToDbBit[idx] = p6 < p7 ? 0 : 1;
   }
-  T.mergeEPerm = new Uint16Array(N_URtoDF * 2);
+  T.mergeEPerm = new Uint16Array(buf, O.mergeEPerm, N_URtoDF * 2);
   for (let urtodf = 0; urtodf < N_URtoDF; urtodf++) {
     COORD.URtoDF.set(a, urtodf);
     let s0 = -1, s1 = -1;
@@ -1363,12 +1985,14 @@ export function initTables(): void {
     T.mergeEPerm[urtodf * 2 + 1] = COORD.EPerm.get(a);
   }
 
-  T.cpermMove18 = buildPerm8MoveTable(true, 18, Array.from({ length: 18 }, (_, i) => i));
-  T.epermMove10 = buildPerm8MoveTable(false, 10, MOVES2);
-  T.mpermMove10 = new Uint8Array(N_SLICE2 * 10);
+  T.cpermMove18 = buildPerm8MoveTable(true, 18, Array.from({ length: 18 }, (_, i) => i), new Uint16Array(buf, O.cpermMove18, N_CPERM * 18));
+  T.epermMove10 = buildPerm8MoveTable(false, 10, MOVES2, new Uint16Array(buf, O.epermMove10, N_EPERM * 10));
+  T.mpermMove10 = new Uint8Array(buf, O.mpermMove10, N_SLICE2 * 10);
   for (let i = 0; i < N_SLICE2; i++) {
     for (let m2 = 0; m2 < 10; m2++) T.mpermMove10[i * 10 + m2] = T.FRtoBR[i * 18 + MOVES2[m2]];
   }
+  new Uint8Array(buf, O.moves2, 10).set(MOVES2);
+  new Uint8Array(buf, O.inM2, 18).set(IN_MOVES2);
 
   T.ccombMove10 = new Uint8Array(N_COMB * 10);
   T.ecombMove10 = new Uint8Array(N_COMB * 10);
@@ -1411,11 +2035,11 @@ export function initTables(): void {
     T.epermToEComb[i] = getComb4(tmpC.ep);
   }
 
-  T.twistConj = new Uint16Array(N_TWIST * 16);
+  T.twistConj = new Uint16Array(buf, O.twistConj, N_TWIST * 16);
   buildConjTableSmall('twist', N_TWIST, T.twistConj);
-  T.flipConj = new Uint16Array(N_FLIP * 16);
+  T.flipConj = new Uint16Array(buf, O.flipConj, N_FLIP * 16);
   buildConjTableSmall('flip', N_FLIP, T.flipConj);
-  T.mpermConj = new Uint8Array(N_SLICE2 * 16);
+  T.mpermConj = new Uint8Array(buf, O.mpermConj, N_SLICE2 * 16);
   for (let i = 0; i < N_SLICE2; i++) {
     COORD.FRtoBR.set(tmpC, i);
     for (let s = 0; s < 16; s++) {
@@ -1424,7 +2048,7 @@ export function initTables(): void {
     }
   }
 
-  T.twistToSym = new Int32Array(N_TWIST);
+  T.twistToSym = new Int32Array(buf, O.twistToSym, N_TWIST);
   T.twistSymToRaw = new Uint16Array(N_TWIST_SYM);
   T.twistSelfSym = new Uint16Array(N_TWIST_SYM);
   const nTwistCls = buildSymClasses(N_TWIST, T.twistConj, T.twistToSym, T.twistSymToRaw, T.twistSelfSym, 0x3333);
@@ -1432,13 +2056,13 @@ export function initTables(): void {
 
   const cpermConjTmp = new Uint16Array(N_CPERM * 16);
   buildPerm8ConjTable(true, cpermConjTmp);
-  T.cpermToSym = new Int32Array(N_CPERM);
-  T.cpermSymToRaw = new Uint16Array(N_PERM_SYM);
-  T.cpermSelfSym = new Uint16Array(N_PERM_SYM);
+  T.cpermToSym = new Int32Array(buf, O.cpermToSym, N_CPERM);
+  T.cpermSymToRaw = new Uint16Array(buf, O.cpermSymToRaw, N_PERM_SYM);
+  T.cpermSelfSym = new Uint16Array(buf, O.cpermSelfSym, N_PERM_SYM);
   const nCPermCls = buildSymClasses(N_CPERM, cpermConjTmp, T.cpermToSym, T.cpermSymToRaw, T.cpermSelfSym);
   if (nCPermCls !== N_PERM_SYM) throw new Error('CPermSym count mismatch: ' + nCPermCls);
 
-  T.epermConj = new Uint16Array(N_EPERM * 16);
+  T.epermConj = new Uint16Array(buf, O.epermConj, N_EPERM * 16);
   buildPerm8ConjTable(false, T.epermConj);
   T.epermToSym = new Int32Array(N_EPERM);
   T.epermSymToRaw = new Uint16Array(N_PERM_SYM);
@@ -1450,24 +2074,16 @@ export function initTables(): void {
     const slice = i % N_SLICE1;
     const twist = (i / N_SLICE1) | 0;
     return T.twist[twist * 18 + m] * N_SLICE1 + T.sliceMove[slice * 18 + m];
-  });
+  }, new Uint8Array(buf, O.sliceTwist, N_SLICE1 * N_TWIST));
   T.sliceFlip = bfsPruning18(N_SLICE1 * N_FLIP, (i, m) => {
     const slice = i % N_SLICE1;
     const flip = (i / N_SLICE1) | 0;
     return T.flip[flip * 18 + m] * N_SLICE1 + T.sliceMove[slice * 18 + m];
-  });
+  }, new Uint8Array(buf, O.sliceFlip, N_SLICE1 * N_FLIP));
   T.twistFlipPrun = bfsSymPruning(
-    N_TWIST_SYM,
-    N_FLIP,
-    T.twistSymToRaw,
-    T.twistSelfSym,
-    T.twist,
-    18,
-    18,
-    T.twistToSym,
-    (f, m) => T.flip[f * 18 + m],
-    T.flipConj,
-    false
+    N_TWIST_SYM, N_FLIP, T.twistSymToRaw, T.twistSelfSym,
+    T.twist, 18, 18, T.twistToSym, (f, m) => T.flip[f * 18 + m], T.flipConj, false,
+    new Uint8Array(buf, O.twistFlipPrun, N_TWIST_SYM * N_FLIP)
   );
 
   const cpermMove10 = new Uint16Array(N_CPERM * 10);
@@ -1477,86 +2093,135 @@ export function initTables(): void {
     for (let m2 = 0; m2 < 10; m2++) cpermMove10[base10 + m2] = T.cpermMove18[base18 + MOVES2[m2]];
   }
   T.mcpermPrun = bfsSymPruning(
-    N_PERM_SYM,
-    N_SLICE2,
-    T.cpermSymToRaw,
-    T.cpermSelfSym,
-    cpermMove10,
-    10,
-    10,
-    T.cpermToSym,
-    (mp, m2) => T.mpermMove10[mp * 10 + m2],
-    T.mpermConj,
-    false
+    N_PERM_SYM, N_SLICE2, T.cpermSymToRaw, T.cpermSelfSym,
+    cpermMove10, 10, 10, T.cpermToSym, (mp, m2) => T.mpermMove10[mp * 10 + m2], T.mpermConj, false,
+    new Uint8Array(buf, O.mcpermPrun, N_PERM_SYM * N_SLICE2)
   );
   T.mepermPrun = bfsSymPruning(
-    N_PERM_SYM,
-    N_SLICE2,
-    T.epermSymToRaw,
-    T.epermSelfSym,
-    T.epermMove10,
-    10,
-    10,
-    T.epermToSym,
-    (mp, m2) => T.mpermMove10[mp * 10 + m2],
-    T.mpermConj,
-    false
+    N_PERM_SYM, N_SLICE2, T.epermSymToRaw, T.epermSelfSym,
+    T.epermMove10, 10, 10, T.epermToSym, (mp, m2) => T.mpermMove10[mp * 10 + m2], T.mpermConj, false
   );
   T.epermCCombPPrun = bfsSymPruning(
-    N_PERM_SYM,
-    N_COMB * N_PARITY,
-    T.epermSymToRaw,
-    T.epermSelfSym,
-    T.epermMove10,
-    10,
-    10,
-    T.epermToSym,
-    (cp, m2) => (T.ccombMove10[(cp >> 1) * 10 + m2] << 1) | PARITY_MOVE[cp & 1][MOVES2[m2]],
-    T.ccombConj,
-    true
+    N_PERM_SYM, N_COMB * N_PARITY, T.epermSymToRaw, T.epermSelfSym,
+    T.epermMove10, 10, 10, T.epermToSym,
+    (cp, m2) => (T.ccombMove10[(cp >> 1) * 10 + m2] << 1) | PARITY_MOVE[cp & 1][MOVES2[m2]], T.ccombConj, true
   );
   T.cpermECombPPrun = bfsSymPruning(
-    N_PERM_SYM,
-    N_COMB * N_PARITY,
-    T.cpermSymToRaw,
-    T.cpermSelfSym,
-    cpermMove10,
-    10,
-    10,
-    T.cpermToSym,
-    (ep, m2) => (T.ecombMove10[(ep >> 1) * 10 + m2] << 1) | PARITY_MOVE[ep & 1][MOVES2[m2]],
-    T.ecombConj,
-    true
+    N_PERM_SYM, N_COMB * N_PARITY, T.cpermSymToRaw, T.cpermSelfSym,
+    cpermMove10, 10, 10, T.cpermToSym,
+    (ep, m2) => (T.ecombMove10[(ep >> 1) * 10 + m2] << 1) | PARITY_MOVE[ep & 1][MOVES2[m2]], T.ecombConj, true
   );
 
-  buildG1HashTable();
-  buildExactP1Table();
+  // FlipSlice symmetry mapping into WASM memory
+  const sliceConj = new Uint16Array(N_SLICE1 * 16);
+  const sliceFlipMask = new Uint16Array(N_SLICE1 * 16);
+  for (let sl = 0; sl < N_SLICE1; sl++) {
+    COORD.FRtoBR.set(tmpC, sl * 24);
+    let e = 0;
+    for (let i = 0; i < 12; i++) if (tmpC.ep[i] === -1) tmpC.ep[i] = e++;
+    tmpC.eo.fill(0);
+    for (let s = 0; s < 16; s++) {
+      conjCubeCubie(tmpC, s, tmpD);
+      sliceConj[sl * 16 + s] = (COORD.FRtoBR.get(tmpD) / 24) | 0;
+      sliceFlipMask[sl * 16 + s] = COORD.flip.get(tmpD);
+    }
+  }
+  T.flipSliceToSym = new Int32Array(buf, O.flipSliceToSym, N_FLIPSLICE).fill(-1);
+  T.flipSliceSelfSym = new Uint16Array(buf, O.flipSliceSelfSym, N_FLIPSLICE_SYM);
+  T.fsSymToFlip = new Uint16Array(buf, O.fsSymToFlip, N_FLIPSLICE_SYM);
+  T.fsSymToSlice = new Uint16Array(buf, O.fsSymToSlice, N_FLIPSLICE_SYM);
+  let clsCount = 0;
+  for (let fs = 0; fs < N_FLIPSLICE; fs++) {
+    if (T.flipSliceToSym[fs] !== -1) continue;
+    const flip = (fs / N_SLICE1) | 0;
+    const sl = fs % N_SLICE1;
+    const cls = clsCount++;
+    T.fsSymToFlip[cls] = flip;
+    T.fsSymToSlice[cls] = sl;
+    let mask = 0;
+    for (let s = 0; s < 16; s++) {
+      const nf = T.flipConj[flip * 16 + s] ^ sliceFlipMask[sl * 16 + s];
+      const nsl = sliceConj[sl * 16 + s];
+      const nfs = nf * N_SLICE1 + nsl;
+      if (nfs === fs) mask |= 1 << s;
+      if (T.flipSliceToSym[nfs] === -1) T.flipSliceToSym[nfs] = (cls << 4) | symInv[s];
+    }
+    T.flipSliceSelfSym[cls] = mask;
+  }
+  if (clsCount !== N_FLIPSLICE_SYM) throw new Error('FlipSliceSym count mismatch: ' + clsCount);
 
-  T.can1Slice = new Uint8Array(N_SLICE1);
-  T.can1Twist = new Uint8Array(N_TWIST);
-  T.can1Flip = new Uint8Array(N_FLIP);
+  // L1 pruning & suffix lookup tables in WASM memory
+  T.can1Slice = new Uint8Array(buf, O.can1Slice, N_SLICE1);
+  T.can1Twist = new Uint8Array(buf, O.can1Twist, N_TWIST);
+  T.can1Flip = new Uint8Array(buf, O.can1Flip, N_FLIP);
   for (let m = 0; m < 18; m++) {
     if (IN_MOVES2[m]) continue;
-    // Reverse of non-G1 move m reaches solved (0,0,0) via m
     const invM = ((m / 3) | 0) * 3 + (2 - (m % 3));
     T.can1Slice[T.sliceMove[invM]] = 1;
     T.can1Twist[T.twist[invM]] = 1;
     T.can1Flip[T.flip[invM]] = 1;
   }
+  T.can2Slice = new Uint8Array(buf, O.can2Slice, N_SLICE1);
+  T.can2Twist = new Uint8Array(buf, O.can2Twist, N_TWIST);
+  T.can2Flip = new Uint8Array(buf, O.can2Flip, N_FLIP);
+  for (let s = 0; s < N_SLICE1; s++) for (let m = 0; m < 18; m++) if (T.can1Slice[T.sliceMove[s * 18 + m]]) { T.can2Slice[s] = 1; break; }
+  for (let t = 0; t < N_TWIST; t++) for (let m = 0; m < 18; m++) if (T.can1Twist[T.twist[t * 18 + m]]) { T.can2Twist[t] = 1; break; }
+  for (let f = 0; f < N_FLIP; f++) for (let m = 0; m < 18; m++) if (T.can1Flip[T.flip[f * 18 + m]]) { T.can2Flip[f] = 1; break; }
+
+  T.leftC = new Uint8Array(buf, O.leftC, 18 * 24);
+  T.leftE = new Uint8Array(buf, O.leftE, 18 * 24);
+  for (let m = 0; m < 18; m++) {
+    const mc = new Cube().turn(m);
+    for (let p = 0; p < 8; p++) for (let o = 0; o < 3; o++) T.leftC[m * 24 + (o * 8 + p)] = ((mc.co[p] + o) % 3) * 8 + mc.cp[p];
+    for (let p = 0; p < 12; p++) for (let o = 0; o < 2; o++) T.leftE[m * 24 + (o * 12 + p)] = (mc.eo[p] ^ o) * 12 + mc.ep[p];
+  }
+  T.mask12ToSlice = new Uint16Array(buf, O.mask12ToSlice, 4096);
+  for (let sl = 0; sl < N_SLICE1; sl++) {
+    COORD.FRtoBR.set(tmpC, sl * 24);
+    let mask = 0;
+    for (let i = 0; i < 12; i++) if (tmpC.ep[i] >= 8) mask |= 1 << i;
+    T.mask12ToSlice[mask] = sl;
+  }
+
+  const next1U8 = new Uint8Array(buf, O.next1, 7 * 32);
+  const next1LenU8 = new Uint8Array(buf, O.next1Len, 7);
+  const next1RevU8 = new Uint8Array(buf, O.next1Rev, 7 * 32);
+  const next1RevLenU8 = new Uint8Array(buf, O.next1RevLen, 7);
+  const next1RevNG1U8 = new Uint8Array(buf, O.next1RevNG1, 7 * 16);
+  const next1RevNG1LenU8 = new Uint8Array(buf, O.next1RevNG1Len, 7);
+  for (let f = 0; f < 7; f++) {
+    next1U8.set(NEXT1[f], f * 32);
+    next1LenU8[f] = NEXT1[f].length;
+    next1RevU8.set(NEXT1_REV[f], f * 32);
+    next1RevLenU8[f] = NEXT1_REV[f].length;
+    next1RevNG1U8.set(NEXT1_REV_NONG1[f], f * 16);
+    next1RevNG1LenU8[f] = NEXT1_REV_NONG1[f].length;
+  }
+  const cnkU16 = new Uint16Array(buf, O.cnk, 12 * 8);
+  for (let n = 0; n < 12; n++) for (let r = 0; r < 8; r++) cnkU16[n * 8 + r] = Cnk(n, r);
+
+  T.ex2 = new Uint8Array(buf, O.ex2, N_EX2_BYTES).fill(0xff);
+  T.g1Keys = new Uint32Array(buf, O.g1Keys, G1_HASH_SIZE);
+  T.g1Dists = new Uint8Array(buf, O.g1Dists, G1_HASH_SIZE);
+
+  wasmEngine = compileWasmEngine(mem, (d1, cp, ep, mp, extraM) => hitCallback(d1, cp, ep, mp, extraM));
+  wasmEngine.buildExactP1();
+  const g1Count = wasmEngine.buildG1Hash();
+  if (g1Count !== 1737491) throw new Error('G1 hash count mismatch: ' + g1Count);
+
   T.ready = true;
 }
 
 export function dist1(flip: number, twist: number, slice: number): number {
   const fsInfo = T.flipSliceToSym[flip * N_SLICE1 + slice];
   const p = (fsInfo >> 4) * N_TWIST + T.twistConj[(twist << 4) | (fsInfo & 15)];
-  const b = T.exactP1[p >> 1];
-  const ex = (p & 1) === 0 ? b & 0x0f : b >> 4;
-  if (ex < EXACT_P1_UNKNOWN) return ex;
+  const code = (T.ex2[p >> 2] >> ((p & 3) << 1)) & 3;
+  const exMin = code === 0 ? 0 : code + 6;
   const a = T.sliceFlip[N_SLICE1 * flip + slice];
   const c = T.sliceTwist[N_SLICE1 * twist + slice];
   const ts = T.twistToSym[twist];
   const d = T.twistFlipPrun[((ts >> 4) << 11) | T.flipConj[(flip << 4) | (ts & 15)]];
-  let mx = ex;
+  let mx = exMin;
   if (a > mx) mx = a;
   if (c > mx) mx = c;
   if (d > mx) mx = d;
@@ -1582,622 +2247,286 @@ export function dist2(cperm: number, eperm: number, mperm: number, parity: numbe
   return mx;
 }
 
-// ---------------------------------------------------------------- 6-Axis Search
+// ---------------------------------------------------------------- 6-Axis WASM Search & Priority Scheduler
 
-interface FrameCoords {
-  flip: number;
-  twist: number;
-  frtobr: number;
-  slice: number;
-  parity: number;
-  cperm: number;
-  urtoul: number;
-  ubtodf: number;
-  dltodb: number;
-  minD1: number;
+interface SearchTask {
+  D: number;
+  tier: number;
+  k: number;
+  d1: number;
+  fIdx: number;
 }
 
-function extractFrameCoords(cube: Cube): FrameCoords {
-  const flip = COORD.flip.get(cube);
-  const twist = COORD.twist.get(cube);
-  const frtobr = COORD.FRtoBR.get(cube);
-  const slice = (frtobr / 24) | 0;
-  const parity = cornerParity(cube);
-  const cperm = COORD.CPerm.get(cube);
-  const urtoul = COORD.URtoUL.get(cube);
-  const ubtodf = COORD.UBtoDF.get(cube);
-  const dltodb = COORD.DLtoDB.get(cube);
-  const minD1 = dist1(flip, twist, slice);
-  return { flip, twist, frtobr, slice, parity, cperm, urtoul, ubtodf, dltodb, minD1 };
+const ALL_TASKS: SearchTask[] = (() => {
+  const tasks: SearchTask[] = [];
+  const add = (D: number, tier: number, kList: number[]) => {
+    for (const k of kList) {
+      if (k > (D >> 1)) continue;
+      const d1 = D - k;
+      const fStep = k === d1 ? 2 : 1;
+      for (let fIdx = 0; fIdx < 6; fIdx += fStep) tasks.push({ D, tier, k, d1, fIdx });
+    }
+  };
+  for (let D = 6; D <= 11; D++) add(D, D, [3, 2, 4, 1, 0]);
+  add(12, 12.0, [3, 2, 4, 1, 0]);
+  add(11, 12.3, [5]);
+  add(12, 12.6, [5]);
+  add(13, 13.0, [4, 3, 2, 5, 1, 0]);
+  add(13, 13.5, [6]);
+  add(14, 14.2, [4, 3, 2, 5, 1, 0]);
+  return tasks;
+})();
+
+interface CubeState {
+  origCube: Cube;
+  baseC: Uint8Array;
+  baseE: Uint8Array;
+  bestLen: number;
+  bestMoves: number[];
+  taskIdx: number;
+  spent: number;
+}
+
+function quickUpperBound(origCube: Cube): { moves: number[]; spent: number } {
+  const c0 = origCube.clone();
+  const c1 = conjugateURF(origCube, 1);
+  const c2 = conjugateURF(origCube, 2);
+  const baseCubes = [c0, c0.invert(), c1, c1.invert(), c2, c2.invert()];
+  const path = new Int8Array(32);
+  const stCp = new Int32Array(16), stFr = new Int32Array(16), stPa = new Int8Array(16);
+  const stUr = new Int32Array(16), stUb = new Int32Array(16), stDl = new Int32Array(16);
+  let bestMoves: number[] = [];
+  let bestLen = 23;
+  let totalSpent = 0;
+  let leafCp = 0, leafEp = 0, leafMp = 0, leafD = 0;
+
+  const phase2 = (depth: number, togo: number, cp: number, ep: number, mp: number, par: number, last: number): boolean => {
+    totalSpent++;
+    if (dist2(cp, ep, mp, par) > togo) return false;
+    const next = NEXT2[last];
+    if (togo === G1_DEPTH + 1) {
+      for (let i = 0; i < next.length; i++) {
+        const m2 = next[i], m = MOVES2[m2];
+        const ncp = T.cpermMove18[cp * 18 + m];
+        const nep = T.epermMove10[ep * 10 + m2];
+        const nmp = T.mpermMove10[mp * 10 + m2];
+        if (g1LookupDist(ncp, nep, nmp) >= 0) {
+          path[depth] = m;
+          leafCp = ncp; leafEp = nep; leafMp = nmp; leafD = depth + 1;
+          return true;
+        }
+      }
+      return false;
+    }
+    for (let i = 0; i < next.length; i++) {
+      const m2 = next[i], m = MOVES2[m2];
+      path[depth] = m;
+      if (phase2(depth + 1, togo - 1, T.cpermMove18[cp * 18 + m], T.epermMove10[ep * 10 + m2], T.mpermMove10[mp * 10 + m2], PARITY_MOVE[par][m], (m / 3) | 0)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  for (let pass = 0; pass < 2 && bestMoves.length === 0; pass++) {
+    if (pass === 1) bestLen = 27;
+    for (let fIdx = 0; fIdx < 6; fIdx++) {
+      const fc = baseCubes[fIdx];
+      const fl0 = COORD.flip.get(fc), tw0 = COORD.twist.get(fc), fr0 = COORD.FRtoBR.get(fc), sl0 = (fr0 / 24) | 0;
+      stCp[0] = COORD.CPerm.get(fc); stFr[0] = fr0; stPa[0] = cornerParity(fc);
+      stUr[0] = COORD.URtoUL.get(fc); stUb[0] = COORD.UBtoDF.get(fc); stDl[0] = COORD.DLtoDB.get(fc);
+      let vc = 0, ve = 0, found = false, budget = pass === 0 ? 2500 : 120000, spent = 0;
+      const p1 = (depth: number, togo: number, fl: number, tw: number, sl: number, last: number): void => {
+        if (++spent > budget || found) return;
+        totalSpent++;
+        if (dist1(fl, tw, sl) > togo) return;
+        if (togo === 0) {
+          for (let i = vc; i < depth; i++) {
+            const m = path[i];
+            stCp[i + 1] = T.cpermMove18[stCp[i] * 18 + m];
+            stFr[i + 1] = T.FRtoBR[stFr[i] * 18 + m];
+            stPa[i + 1] = PARITY_MOVE[stPa[i]][m];
+          }
+          vc = depth;
+          const cp = stCp[depth], mp = stFr[depth] % 24, par = stPa[depth];
+          const lim = bestLen - 1 - depth;
+          if (lim < 0) return;
+          const cs = T.cpermToSym[cp];
+          if (T.mcpermPrun[(cs >> 4) * 24 + T.mpermConj[mp * 16 + (cs & 15)]] > lim + (depth > 0 ? 1 : 0)) return;
+          for (let i = ve; i < depth; i++) {
+            const m = path[i];
+            stUr[i + 1] = T.URtoUL[stUr[i] * 18 + m];
+            stUb[i + 1] = T.UBtoDF[stUb[i] * 18 + m];
+            stDl[i + 1] = T.DLtoDB[stDl[i] * 18 + m];
+          }
+          ve = depth;
+          const urdf = T.merge[stUr[depth] * 336 + stUb[depth]];
+          const ep = T.mergeEPerm[(urdf << 1) | T.dlToDbBit[stDl[depth]]];
+          const d2min = dist2(cp, ep, mp, par);
+          if (d2min > lim + (depth > 0 ? 1 : 0)) return;
+          const gd = g1LookupDist(cp, ep, mp);
+          if (gd >= 0 && gd <= lim + (depth > 0 ? 1 : 0)) {
+            const mapped = simplifyMoves(mapMovesBack(Array.from(path.subarray(0, depth)).concat(g1Reconstruct(cp, ep, mp)), fIdx));
+            if (mapped.length < bestLen && origCube.clone().apply(mapped).isSolved()) { bestLen = mapped.length; bestMoves = mapped; found = true; }
+            return;
+          }
+          const lastF = depth ? (path[depth - 1] / 3) | 0 : 6;
+          for (let d2 = Math.max(G1_DEPTH + 1, d2min); d2 <= lim; d2++) {
+            if (phase2(depth, d2, cp, ep, mp, par, lastF)) {
+              const mapped = simplifyMoves(mapMovesBack(Array.from(path.subarray(0, leafD)).concat(g1Reconstruct(leafCp, leafEp, leafMp)), fIdx));
+              if (mapped.length < bestLen && origCube.clone().apply(mapped).isSolved()) { bestLen = mapped.length; bestMoves = mapped; found = true; }
+              return;
+            }
+          }
+          return;
+        }
+        if (vc > depth) vc = depth;
+        if (ve > depth) ve = depth;
+        const next = NEXT1[last];
+        for (let i = 0; i < next.length; i++) {
+          const m = next[i];
+          if (togo === 1 && IN_MOVES2[m]) continue;
+          path[depth] = m;
+          p1(depth + 1, togo - 1, T.flip[fl * 18 + m], T.twist[tw * 18 + m], T.sliceMove[sl * 18 + m], (m / 3) | 0);
+          if (vc > depth) vc = depth;
+          if (ve > depth) ve = depth;
+          if (found || spent > budget) return;
+        }
+      };
+      for (let d1 = dist1(fl0, tw0, sl0); d1 < bestLen && !found && spent < budget; d1++) {
+        p1(0, d1, fl0, tw0, sl0, 6);
+      }
+      if (pass === 1 && bestMoves.length > 0) break;
+    }
+  }
+  return { moves: bestMoves, spent: totalSpent };
+}
+
+function makeCubeState(origCube: Cube): CubeState {
+  if (origCube.isSolved()) {
+    return { origCube, baseC: new Uint8Array(48), baseE: new Uint8Array(72), bestLen: 0, bestMoves: [], taskIdx: ALL_TASKS.length, spent: 0 };
+  }
+  const c0 = origCube.clone();
+  const c1 = conjugateURF(origCube, 1);
+  const c2 = conjugateURF(origCube, 2);
+  const baseCubes = [c0, c0.invert(), c1, c1.invert(), c2, c2.invert()];
+  const baseC = new Uint8Array(48);
+  const baseE = new Uint8Array(72);
+  for (let f = 0; f < 6; f++) {
+    const bc = baseCubes[f];
+    for (let i = 0; i < 8; i++) baseC[f * 8 + i] = bc.co[i] * 8 + bc.cp[i];
+    for (let i = 0; i < 12; i++) baseE[f * 12 + i] = bc.eo[i] * 12 + bc.ep[i];
+  }
+  const q = quickUpperBound(origCube);
+  return {
+    origCube,
+    baseC,
+    baseE,
+    bestLen: q.moves.length > 0 ? q.moves.length : 28,
+    bestMoves: q.moves,
+    taskIdx: 0,
+    spent: q.spent,
+  };
+}
+
+let activeState: CubeState | null = null;
+
+function runWasmTask(state: CubeState, task: SearchTask, taskBudget: number): number {
+  if (task.D >= state.bestLen) return 0;
+  const buf = T.mem.buffer;
+  const memU8 = new Uint8Array(buf);
+  if (activeState !== state) {
+    memU8.set(state.baseC, O.baseC);
+    memU8.set(state.baseE, O.baseE);
+    activeState = state;
+  }
+  hitCallback = (depth1, cp, ep, mp, extraM) => {
+    const raw: number[] = [];
+    for (let i = 0; i < depth1; i++) raw.push(memU8[O.path + i]);
+    if (extraM >= 0) raw.push(extraM);
+    const tail = g1Reconstruct(cp, ep, mp);
+    for (let i = 0; i < tail.length; i++) raw.push(tail[i]);
+    for (let i = 0; i < task.k; i++) raw.push(memU8[O.sfx + i]);
+    const mapped = simplifyMoves(mapMovesBack(raw, task.fIdx));
+    if (mapped.length < state.bestLen && state.origCube.clone().apply(mapped).isSolved()) {
+      state.bestLen = mapped.length;
+      state.bestMoves = mapped;
+    }
+    return state.bestLen;
+  };
+  return wasmEngine.runTask(task.fIdx, task.D, task.k, task.d1, state.bestLen, taskBudget);
 }
 
 export function solveCube6Axis(origCube: Cube, nodeBudget: number): { moves: number[]; nodes: number } {
   initTables();
   if (origCube.isSolved()) return { moves: [], nodes: 0 };
-
-  const c0 = origCube.clone();
-  const c1 = conjugateURF(origCube, 1);
-  const c2 = conjugateURF(origCube, 2);
-  const baseCubes: Cube[] = [c0, c0.invert(), c1, c1.invert(), c2, c2.invert()];
-  const frames: FrameCoords[] = baseCubes.map(extractFrameCoords);
-
-  const path = new Int8Array(64);
-  const stCperm = new Int32Array(64);
-  const stFrtobr = new Int32Array(64);
-  const stParity = new Int8Array(64);
-  const stUrtoul = new Int32Array(64);
-  const stUbtodf = new Int32Array(64);
-  const stDltodb = new Int32Array(64);
-  const tmpCubes = [new Cube(), new Cube(), new Cube(), new Cube(), new Cube()];
-  const sfxMoves = new Int8Array(8);
-
-  // Hoisted typed-array locals for V8 hot-loop optimization
-  const fMove = T.flip;
-  const tMove = T.twist;
-  const sMove = T.sliceMove;
-  const fsToSym = T.flipSliceToSym;
-  const twConj = T.twistConj;
-  const exP1 = T.exactP1;
-  const slFlip = T.sliceFlip;
-  const slTwist = T.sliceTwist;
-  const twToSym = T.twistToSym;
-  const flConj = T.flipConj;
-  const tfPrun = T.twistFlipPrun;
-  const cpMove18 = T.cpermMove18;
-  const epMove10 = T.epermMove10;
-  const mpMove10 = T.mpermMove10;
-  const frMove = T.FRtoBR;
-  const urulMove = T.URtoUL;
-  const ubdfMove = T.UBtoDF;
-  const dldbMove = T.DLtoDB;
-  const c1Slice = T.can1Slice;
-  const c1Twist = T.can1Twist;
-  const c1Flip = T.can1Flip;
-
-  let bestMoves: number[] = [];
-  let bestLen = 23;
-  let totalSpent = 0;
-
-  function recordCandidate(raw: number[], fIdx: number): boolean {
-    const mapped = simplifyMoves(mapMovesBack(raw, fIdx));
-    if (mapped.length < bestLen && origCube.clone().apply(mapped).isSolved()) {
-      bestMoves = mapped;
-      bestLen = mapped.length;
-      return true;
-    }
-    return false;
+  const s = makeCubeState(origCube);
+  while (s.taskIdx < ALL_TASKS.length && s.spent < nodeBudget) {
+    s.spent += runWasmTask(s, ALL_TASKS[s.taskIdx++], nodeBudget - s.spent);
   }
+  return { moves: s.bestMoves, nodes: s.spent };
+}
 
-  function runFrameSearch(
-    fIdx: number,
-    d1: number,
-    callBudget: number,
-    stopOnFirst: boolean,
-    d2Cap = 99
-  ): { spent: number; hitBudget: boolean; found: boolean } {
-    const fc = frames[fIdx];
-    stCperm[0] = fc.cperm;
-    stFrtobr[0] = fc.frtobr;
-    stParity[0] = fc.parity;
-    stUrtoul[0] = fc.urtoul;
-    stUbtodf[0] = fc.ubtodf;
-    stDltodb[0] = fc.dltodb;
-    let validC = 0;
-    let validE = 0;
-    let spent = 0;
-    let hitBudget = false;
-    let found = false;
-    let leafHitCp = 0, leafHitEp = 0, leafHitMp = 0, leafHitDepth = 0;
+export function solveBatch(cubes: Cube[], totalWorkBudget: number): number[][] {
+  initTables();
+  const states = cubes.map(makeCubeState);
+  let totalSpent = states.reduce((acc, s) => acc + s.spent, 0);
 
-    function phase2(depth: number, togo: number, cperm: number, eperm: number, mperm: number, parity: number, last: number): boolean {
-      if (++spent > callBudget) {
-        hitBudget = true;
-        return false;
-      }
-      if (dist2(cperm, eperm, mperm, parity) > togo) return false;
-      const next = NEXT2[last];
-      if (togo === G1_DEPTH + 1) {
-        for (let k = 0; k < next.length; k++) {
-          const m2 = next[k];
-          const m = MOVES2[m2];
-          const ncp = cpMove18[cperm * 18 + m];
-          const nep = epMove10[eperm * 10 + m2];
-          const nmp = mpMove10[mperm * 10 + m2];
-          if (g1LookupDist(ncp, nep, nmp) >= 0) {
-            path[depth] = m;
-            leafHitCp = ncp;
-            leafHitEp = nep;
-            leafHitMp = nmp;
-            leafHitDepth = depth + 1;
-            return true;
-          }
-        }
-        return false;
-      }
-      for (let k = 0; k < next.length; k++) {
-        const m2 = next[k];
-        const m = MOVES2[m2];
-        path[depth] = m;
-        if (
-          phase2(
-            depth + 1,
-            togo - 1,
-            cpMove18[cperm * 18 + m],
-            epMove10[eperm * 10 + m2],
-            mpMove10[mperm * 10 + m2],
-            PARITY_MOVE[parity][m],
-            (m / 3) | 0
-          )
-        ) {
-          return true;
-        }
-        if (hitBudget) return false;
-      }
-      return false;
-    }
-
-    function startPhase2(depth1: number): void {
-      const rawD2Limit = bestLen - 1 - depth1;
-      if (rawD2Limit < 0) return;
-      const d2Limit = rawD2Limit < d2Cap ? rawD2Limit : d2Cap;
-
-      for (let i = validC; i < depth1; i++) {
-        const m = path[i];
-        stCperm[i + 1] = cpMove18[stCperm[i] * 18 + m];
-        stFrtobr[i + 1] = frMove[stFrtobr[i] * 18 + m];
-        stParity[i + 1] = PARITY_MOVE[stParity[i]][m];
-      }
-      validC = depth1;
-
-      const cperm = stCperm[depth1];
-      const mperm = stFrtobr[depth1] % 24;
-      const parity = stParity[depth1];
-      const maxD2Allowed = depth1 > 0 ? d2Limit + 1 : d2Limit;
-
-      const cs = T.cpermToSym[cperm];
-      if (T.mcpermPrun[(cs >> 4) * 24 + T.mpermConj[mperm * 16 + (cs & 15)]] > maxD2Allowed) return;
-
-      for (let i = validE; i < depth1; i++) {
-        const m = path[i];
-        stUrtoul[i + 1] = urulMove[stUrtoul[i] * 18 + m];
-        stUbtodf[i + 1] = ubdfMove[stUbtodf[i] * 18 + m];
-        stDltodb[i + 1] = dldbMove[stDltodb[i] * 18 + m];
-      }
-      validE = depth1;
-
-      const urtodf = T.merge[stUrtoul[depth1] * 336 + stUbtodf[depth1]];
-      const eperm = T.mergeEPerm[(urtodf << 1) | T.dlToDbBit[stDltodb[depth1]]];
-      const d2min = dist2(cperm, eperm, mperm, parity);
-      if (d2min > maxD2Allowed) return;
-
-      const gd = g1LookupDist(cperm, eperm, mperm);
-      if (gd >= 0) {
-        if (gd <= rawD2Limit || (gd === rawD2Limit + 1 && depth1 > 0)) {
-          const suffix = g1Reconstruct(cperm, eperm, mperm);
-          const raw = Array.from(path.subarray(0, depth1)).concat(suffix);
-          if (recordCandidate(raw, fIdx)) found = true;
-        }
-        return;
-      }
-
-      if (d2min > d2Limit || d2Limit <= G1_DEPTH) return;
-      const d2Start = G1_DEPTH + 1 > d2min ? G1_DEPTH + 1 : d2min;
-      if (d2Start > d2Limit) return;
-
-      const last = depth1 === 0 ? 6 : (path[depth1 - 1] / 3) | 0;
-      for (let d2 = d2Start; d2 <= d2Limit; d2++) {
-        if (phase2(depth1, d2, cperm, eperm, mperm, parity, last)) {
-          const suffix = g1Reconstruct(leafHitCp, leafHitEp, leafHitMp);
-          const raw = Array.from(path.subarray(0, leafHitDepth)).concat(suffix);
-          if (recordCandidate(raw, fIdx)) found = true;
-          return;
-        }
-        if (hitBudget) return;
-      }
-    }
-
-    function phase1(depth: number, togo: number, flip: number, twist: number, slice: number, last: number): void {
-      if (++spent > callBudget) {
-        hitBudget = true;
-        return;
-      }
-      const fsInfo = fsToSym[flip * N_SLICE1 + slice];
-      const p = (fsInfo >> 4) * N_TWIST + twConj[(twist << 4) | (fsInfo & 15)];
-      const pb = exP1[p >> 1];
-      const ex = (p & 1) === 0 ? pb & 0x0f : pb >> 4;
-      if (ex > togo) return;
-
-      if (togo === 2) {
-        if (validC > depth) validC = depth;
-        if (validE > depth) validE = depth;
-        const next = NEXT1[last];
-        const fBase = flip * 18;
-        const tBase = twist * 18;
-        const sBase = slice * 18;
-        for (let k = 0; k < next.length; k++) {
-          const m1 = next[k];
-          const sl1 = sMove[sBase + m1];
-          if (c1Slice[sl1] === 0) continue;
-          const tw1 = tMove[tBase + m1];
-          if (c1Twist[tw1] === 0) continue;
-          const fl1 = fMove[fBase + m1];
-          if (c1Flip[fl1] === 0) continue;
-          path[depth] = m1;
-          const next2 = NEXT1[(m1 / 3) | 0];
-          const f1Base = fl1 * 18;
-          const t1Base = tw1 * 18;
-          const s1Base = sl1 * 18;
-          for (let k2 = 0; k2 < next2.length; k2++) {
-            const m2 = next2[k2];
-            if (sMove[s1Base + m2] === 0 && tMove[t1Base + m2] === 0 && fMove[f1Base + m2] === 0 && !IN_MOVES2[m2]) {
-              path[depth + 1] = m2;
-              startPhase2(depth + 2);
-              if (validC > depth + 1) validC = depth + 1;
-              if (validE > depth + 1) validE = depth + 1;
-              if (hitBudget || (stopOnFirst && found)) {
-                if (validC > depth) validC = depth;
-                if (validE > depth) validE = depth;
-                return;
-              }
-            }
-          }
-          if (validC > depth) validC = depth;
-          if (validE > depth) validE = depth;
-        }
-        return;
-      }
-
-      if (ex === EXACT_P1_UNKNOWN && togo >= EXACT_P1_UNKNOWN) {
-        if (slFlip[N_SLICE1 * flip + slice] > togo) return;
-        if (slTwist[N_SLICE1 * twist + slice] > togo) return;
-        const ts = twToSym[twist];
-        if (tfPrun[((ts >> 4) << 11) | flConj[(flip << 4) | (ts & 15)]] > togo) return;
-      }
-
-      if (validC > depth) validC = depth;
-      if (validE > depth) validE = depth;
-      const next = NEXT1[last];
-      const fBase = flip * 18;
-      const tBase = twist * 18;
-      const sBase = slice * 18;
-      for (let k = 0; k < next.length; k++) {
-        const m = next[k];
-        path[depth] = m;
-        phase1(depth + 1, togo - 1, fMove[fBase + m], tMove[tBase + m], sMove[sBase + m], (m / 3) | 0);
-        if (validC > depth) validC = depth;
-        if (validE > depth) validE = depth;
-        if (hitBudget || (stopOnFirst && found)) return;
-      }
-    }
-
-    if (d1 === 0) {
-      if (fc.minD1 === 0) {
-        spent = 1;
-        startPhase2(0);
-      }
-    } else if (d1 === 1) {
-      if (fc.minD1 <= 1) {
-        spent = 1;
-        const fBase = fc.flip * 18;
-        const tBase = fc.twist * 18;
-        const sBase = fc.slice * 18;
-        for (let m = 0; m < 18; m++) {
-          if (sMove[sBase + m] === 0 && tMove[tBase + m] === 0 && fMove[fBase + m] === 0 && !IN_MOVES2[m]) {
-            path[0] = m;
-            validC = 0;
-            validE = 0;
-            startPhase2(1);
-            if (hitBudget || (stopOnFirst && found)) break;
-          }
-        }
-      }
-    } else {
-      phase1(0, d1, fc.flip, fc.twist, fc.slice, 6);
-    }
-    return { spent: Math.min(spent, callBudget), hitBudget, found };
-  }
-
-  function searchSandwichK(fIdx: number, kLen: number, targetD1: number, callBudget: number): { spent: number; hitBudget: boolean } {
-    if (kLen + targetD1 >= bestLen) return { spent: 0, hitBudget: false };
-    let spent = 0;
-    let hitBudget = false;
-    let validC = 0;
-    let validE = 0;
-
-    function checkSandwichLeaf(depth1: number): void {
-      const d2Lim = bestLen - 1 - depth1 - kLen;
-      if (d2Lim < 0) return;
-      const capD2 = d2Lim < G1_DEPTH ? d2Lim : G1_DEPTH;
-
-      for (let i = validC; i < depth1; i++) {
-        const m = path[i];
-        stCperm[i + 1] = cpMove18[stCperm[i] * 18 + m];
-        stFrtobr[i + 1] = frMove[stFrtobr[i] * 18 + m];
-      }
-      validC = depth1;
-
-      const cp = stCperm[depth1];
-      const mp = stFrtobr[depth1] % 24;
-      const cs = T.cpermToSym[cp];
-      if (T.mcpermPrun[(cs >> 4) * 24 + T.mpermConj[mp * 16 + (cs & 15)]] > capD2 + 1) return;
-
-      for (let i = validE; i < depth1; i++) {
-        const m = path[i];
-        stUrtoul[i + 1] = urulMove[stUrtoul[i] * 18 + m];
-        stUbtodf[i + 1] = ubdfMove[stUbtodf[i] * 18 + m];
-        stDltodb[i + 1] = dldbMove[stDltodb[i] * 18 + m];
-      }
-      validE = depth1;
-
-      const urtodf = T.merge[stUrtoul[depth1] * 336 + stUbtodf[depth1]];
-      const ep = T.mergeEPerm[(urtodf << 1) | T.dlToDbBit[stDltodb[depth1]]];
-      const gd = g1LookupDist(cp, ep, mp);
-      if (gd >= 0 && gd <= d2Lim + 1) {
-        const raw = Array.from(path.subarray(0, depth1)).concat(
-          g1Reconstruct(cp, ep, mp),
-          Array.from(sfxMoves.subarray(0, kLen))
-        );
-        recordCandidate(raw, fIdx);
-      }
-    }
-
-    function p1Sandwich(depth: number, togo: number, flip: number, twist: number, slice: number, last: number): void {
-      if (++spent > callBudget) {
-        hitBudget = true;
-        return;
-      }
-      const fsInfo = fsToSym[flip * N_SLICE1 + slice];
-      const p = (fsInfo >> 4) * N_TWIST + twConj[(twist << 4) | (fsInfo & 15)];
-      const pb = exP1[p >> 1];
-      const ex = (p & 1) === 0 ? pb & 0x0f : pb >> 4;
-      if (ex > togo) return;
-
-      if (togo === 2) {
-        if (validC > depth) validC = depth;
-        if (validE > depth) validE = depth;
-        const next = NEXT1[last];
-        const fBase = flip * 18;
-        const tBase = twist * 18;
-        const sBase = slice * 18;
-        for (let k = 0; k < next.length; k++) {
-          const m1 = next[k];
-          const sl1 = sMove[sBase + m1];
-          if (c1Slice[sl1] === 0) continue;
-          const tw1 = tMove[tBase + m1];
-          if (c1Twist[tw1] === 0) continue;
-          const fl1 = fMove[fBase + m1];
-          if (c1Flip[fl1] === 0) continue;
-          path[depth] = m1;
-          const next2 = NEXT1[(m1 / 3) | 0];
-          const f1Base = fl1 * 18;
-          const t1Base = tw1 * 18;
-          const s1Base = sl1 * 18;
-          for (let k2 = 0; k2 < next2.length; k2++) {
-            const m2 = next2[k2];
-            if (sMove[s1Base + m2] === 0 && tMove[t1Base + m2] === 0 && fMove[f1Base + m2] === 0 && !IN_MOVES2[m2]) {
-              path[depth + 1] = m2;
-              checkSandwichLeaf(depth + 2);
-              if (validC > depth + 1) validC = depth + 1;
-              if (validE > depth + 1) validE = depth + 1;
-              if (hitBudget || kLen + targetD1 >= bestLen) {
-                if (validC > depth) validC = depth;
-                if (validE > depth) validE = depth;
-                return;
-              }
-            }
-          }
-          if (validC > depth) validC = depth;
-          if (validE > depth) validE = depth;
-        }
-        return;
-      }
-
-      if (ex === EXACT_P1_UNKNOWN && togo >= EXACT_P1_UNKNOWN) {
-        if (slFlip[N_SLICE1 * flip + slice] > togo) return;
-        if (slTwist[N_SLICE1 * twist + slice] > togo) return;
-        const ts = twToSym[twist];
-        if (tfPrun[((ts >> 4) << 11) | flConj[(flip << 4) | (ts & 15)]] > togo) return;
-      }
-
-      if (validC > depth) validC = depth;
-      if (validE > depth) validE = depth;
-      const next = NEXT1[last];
-      const fBase = flip * 18;
-      const tBase = twist * 18;
-      const sBase = slice * 18;
-      for (let k = 0; k < next.length; k++) {
-        const m = next[k];
-        path[depth] = m;
-        p1Sandwich(depth + 1, togo - 1, fMove[fBase + m], tMove[tBase + m], sMove[sBase + m], (m / 3) | 0);
-        if (validC > depth) validC = depth;
-        if (validE > depth) validE = depth;
-        if (hitBudget || kLen + targetD1 >= bestLen) return;
-      }
-    }
-
-    function runCubeState(sc: Cube): void {
-      if (++spent > callBudget) {
-        hitBudget = true;
-        return;
-      }
-      if (kLen + targetD1 >= bestLen) return;
-      let fl0 = 0;
-      for (let i = 0; i <= 10; i++) fl0 = 2 * fl0 + sc.eo[i];
-      let tw0 = 0;
-      for (let i = 0; i <= 6; i++) tw0 = 3 * tw0 + sc.co[i];
-      const fr0 = COORD.FRtoBR.get(sc);
-      const sl0 = (fr0 / 24) | 0;
-
-      const fsInfo = fsToSym[fl0 * N_SLICE1 + sl0];
-      const p = (fsInfo >> 4) * N_TWIST + twConj[(tw0 << 4) | (fsInfo & 15)];
-      const pb = exP1[p >> 1];
-      const ex = (p & 1) === 0 ? pb & 0x0f : pb >> 4;
-      if (ex > targetD1) return;
-      if (ex === EXACT_P1_UNKNOWN && targetD1 >= EXACT_P1_UNKNOWN && dist1(fl0, tw0, sl0) > targetD1) return;
-
-      stCperm[0] = COORD.CPerm.get(sc);
-      stFrtobr[0] = fr0;
-      stUrtoul[0] = COORD.URtoUL.get(sc);
-      stUbtodf[0] = COORD.UBtoDF.get(sc);
-      stDltodb[0] = COORD.DLtoDB.get(sc);
-      validC = 0;
-      validE = 0;
-
-      if (targetD1 === 0) {
-        checkSandwichLeaf(0);
-      } else if (targetD1 === 1) {
-        const fBase = fl0 * 18;
-        const tBase = tw0 * 18;
-        const sBase = sl0 * 18;
-        for (let m = 0; m < 18; m++) {
-          if (sMove[sBase + m] === 0 && tMove[tBase + m] === 0 && fMove[fBase + m] === 0 && !IN_MOVES2[m]) {
-            path[0] = m;
-            validC = 0;
-            validE = 0;
-            checkSandwichLeaf(1);
-            if (kLen + targetD1 >= bestLen) break;
-          }
-        }
-      } else {
-        p1Sandwich(0, targetD1, fl0, tw0, sl0, 6);
-      }
-    }
-
-    function genSuffix(pos: number, srcCube: Cube, nextFace: number): void {
-      if (hitBudget || kLen + targetD1 >= bestLen) return;
-      const sfxIdx = kLen - 1 - pos;
-      const dstCube = tmpCubes[pos + 1];
-      if (pos === kLen - 1) {
-        const list = NEXT1_REV_NONG1[nextFace];
-        for (let i = 0; i < list.length; i++) {
-          const m = list[i];
-          sfxMoves[0] = m;
-          leftTurnCube(m, srcCube, dstCube);
-          runCubeState(dstCube);
-          if (hitBudget || kLen + targetD1 >= bestLen) return;
-        }
-      } else {
-        const list = NEXT1_REV[nextFace];
-        for (let i = 0; i < list.length; i++) {
-          const m = list[i];
-          sfxMoves[sfxIdx] = m;
-          leftTurnCube(m, srcCube, dstCube);
-          genSuffix(pos + 1, dstCube, (m / 3) | 0);
-          if (hitBudget || kLen + targetD1 >= bestLen) return;
-        }
-      }
-    }
-
-    genSuffix(0, baseCubes[fIdx], 6);
-    return { spent: Math.min(spent, callBudget), hitBudget };
-  }
-
-  // Stage 1: Quick upper-bound pass across all 6 frames
-  bestLen = 23;
-  const quickPerFrame = Math.min(12_000, Math.floor(nodeBudget / 12));
-  for (let f = 0; f < 6 && totalSpent < nodeBudget; f++) {
-    let fSpent = 0;
-    const cap = Math.min(quickPerFrame, nodeBudget - totalSpent);
-    for (let d1 = frames[f].minD1; d1 < bestLen && fSpent < cap && totalSpent < nodeBudget; d1++) {
-      const r = runFrameSearch(f, d1, Math.min(cap - fSpent, nodeBudget - totalSpent), true);
-      fSpent += r.spent;
-      totalSpent += r.spent;
-      if (r.found) break;
-    }
-  }
-  if (bestMoves.length === 0 && totalSpent < nodeBudget) {
-    for (let d1 = frames[0].minD1; d1 < bestLen && totalSpent < nodeBudget; d1++) {
-      const r = runFrameSearch(0, d1, nodeBudget - totalSpent, true);
-      totalSpent += r.spent;
-      if (r.found) break;
-    }
-  }
-  if (bestMoves.length === 0 && totalSpent < nodeBudget) {
-    bestLen = 27;
-    for (let d1 = frames[0].minD1; d1 < bestLen && totalSpent < nodeBudget; d1++) {
-      const r = runFrameSearch(0, d1, nodeBudget - totalSpent, true);
-      totalSpent += r.spent;
-      if (r.found) break;
+  // Pass 1: fast D <= 11 tiers across all cubes
+  for (const s of states) {
+    while (s.taskIdx < ALL_TASKS.length && ALL_TASKS[s.taskIdx].tier <= 11 && totalSpent < totalWorkBudget) {
+      const sp = runWasmTask(s, ALL_TASKS[s.taskIdx++], Math.min(5_000_000, totalWorkBudget - totalSpent));
+      s.spent += sp;
+      totalSpent += sp;
     }
   }
 
-  // Stage 2: Complete k = 0 search for d1 = 0..11 across all 6 frames (handles deep Phase 2 d2 >= 8)
-  const frameDoneAtD1 = new Int8Array(6).fill(-1);
-  for (let d1 = 0; d1 <= 11 && d1 < bestLen && totalSpent < nodeBudget; d1++) {
-    if (bestLen <= 14) break;
-    let remDepth = nodeBudget - totalSpent;
-    for (let f = 0; f < 6 && totalSpent < nodeBudget; f++) {
-      const frameCap = Math.max(1, Math.floor(remDepth / (6 - f)));
-      if (d1 < frames[f].minD1 || d1 >= bestLen || frameDoneAtD1[f] >= d1) continue;
-      const quota = Math.min(frameCap, nodeBudget - totalSpent);
-      if (quota <= 0) break;
-      const r = runFrameSearch(f, d1, quota, false);
-      totalSpent += r.spent;
-      remDepth = Math.max(0, remDepth - r.spent);
-      if (!r.hitBudget) frameDoneAtD1[f] = d1;
-      if (bestLen <= 14) break;
-    }
-  }
-
-  // Stage 3: Level-ordered 6-axis G1-Sandwich search D = k + d1 (k = 0..4, O(1) G1 lookup)
-  for (let D = 9; D < bestLen && totalSpent < nodeBudget; D++) {
-    if (bestLen <= 14) break;
-    const kList = D <= 12 ? [0, 1, 2, 3, 4] : [1, 2, 3, 4, 0];
-    const remAtD = nodeBudget - totalSpent;
-    const dBudget = D <= 12 ? remAtD : D === 13 ? Math.floor(remAtD * 0.85) : remAtD;
-    let remD = Math.min(dBudget, remAtD);
-
-    for (let ki = 0; ki < kList.length && totalSpent < nodeBudget && D < bestLen; ki++) {
-      const k = kList[ki];
-      const d1 = D - k;
-      if (d1 < 0 || (k === 0 && d1 <= 11)) continue;
-      const kBudget = D <= 12 ? remD : Math.max(1, Math.floor(remD / (kList.length - ki)));
-      let remK = Math.min(kBudget, nodeBudget - totalSpent);
-
-      for (let f = 0; f < 6 && totalSpent < nodeBudget && D < bestLen; f++) {
-        const frameCap = Math.max(1, Math.floor(remK / (6 - f)));
-        const quota = Math.min(frameCap, nodeBudget - totalSpent);
-        if (quota <= 0) break;
-        if (k === 0) {
-          if (d1 < frames[f].minD1 || frameDoneAtD1[f] >= d1) continue;
-          const r = runFrameSearch(f, d1, quota, false);
-          totalSpent += r.spent;
-          remK = Math.max(0, remK - r.spent);
-          remD = Math.max(0, remD - r.spent);
-          if (!r.hitBudget) frameDoneAtD1[f] = d1;
-        } else {
-          const r = searchSandwichK(f, k, d1, quota);
-          totalSpent += r.spent;
-          remK = Math.max(0, remK - r.spent);
-          remD = Math.max(0, remD - r.spent);
-        }
-        if (bestLen <= 14) break;
+  // Pass 2: balanced priority scheduler across remaining tasks
+  const TASK_CAP = 25_000_000;
+  while (totalSpent < totalWorkBudget) {
+    let bestIdx = -1;
+    let bestPrio = -1e9;
+    for (let i = 0; i < states.length; i++) {
+      const s = states[i];
+      if (s.taskIdx >= ALL_TASKS.length) continue;
+      const t = ALL_TASKS[s.taskIdx];
+      if (t.D >= s.bestLen) {
+        s.taskIdx = ALL_TASKS.length;
+        continue;
+      }
+      const prio = s.bestLen * 10 - t.tier * 20 - s.spent / 1e9;
+      if (prio > bestPrio) {
+        bestPrio = prio;
+        bestIdx = i;
       }
     }
+    if (bestIdx === -1) break;
+    const s = states[bestIdx];
+    const sp = runWasmTask(s, ALL_TASKS[s.taskIdx++], Math.min(TASK_CAP, totalWorkBudget - totalSpent));
+    s.spent += sp;
+    totalSpent += sp;
   }
 
-  return { moves: bestMoves, nodes: totalSpent };
+  return states.map((s) => s.bestMoves);
 }
 
 // ---------------------------------------------------------------- Entrypoint
 
 function main(): void {
   const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
-  const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+  const O_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
   initTables();
   const ids = readdirSync(I).sort();
-  const TOTAL_BUDGET = 65_000_000;
-  let remainingBudget = TOTAL_BUDGET;
-
-  for (let idx = 0; idx < ids.length; idx++) {
-    const id = ids[idx];
-    const cube = Cube.fromFacelets(readFileSync(join(I, id, 'cube.txt'), 'utf8').trim());
-    if (cube === null) throw new Error(`${id}/cube.txt names no cube`);
-    const cubeBudget = Math.floor(remainingBudget / (ids.length - idx));
-    const { moves, nodes } = solveCube6Axis(cube, cubeBudget);
-    remainingBudget -= nodes;
-    mkdirSync(join(O, id), { recursive: true });
-    writeFileSync(join(O, id, 'solution.txt'), moves.map(moveName).join(' ') + '\n');
+  const cubes = ids.map((id) => {
+    const c = Cube.fromFacelets(readFileSync(join(I, id, 'cube.txt'), 'utf8').trim());
+    if (c === null) throw new Error(`${id}/cube.txt names no cube`);
+    return c;
+  });
+  const GLOBAL_WORK_BUDGET = 175_000_000;
+  const solutions = solveBatch(cubes, GLOBAL_WORK_BUDGET);
+  for (let i = 0; i < ids.length; i++) {
+    mkdirSync(join(O_DIR, ids[i]), { recursive: true });
+    writeFileSync(join(O_DIR, ids[i], 'solution.txt'), solutions[i].map(moveName).join(' ') + '\n');
   }
 }
 
