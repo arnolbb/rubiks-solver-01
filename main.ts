@@ -643,6 +643,10 @@ const N_TWIST_SYM = 324;
 const N_FLIP = 2048;
 const N_FRtoBR = 11880;
 const N_SLICE1 = 495;
+const N_FLIPSLICE = N_FLIP * N_SLICE1; // 1,013,760
+const N_FLIPSLICE_SYM = 64430;
+const EXACT_P1_EXPAND = 7; // marks exact 0..8, unknown = 9
+const EXACT_P1_UNKNOWN = 9;
 const N_SLICE2 = 24;
 const N_CPERM = 40320;
 const N_EPERM = 40320;
@@ -722,6 +726,10 @@ export interface Tables {
   sliceTwist: Uint8Array;
   sliceFlip: Uint8Array;
   twistFlipPrun: Uint8Array;
+  flipSliceToSym: Int32Array;
+  flipSliceSymToRaw: Int32Array;
+  flipSliceSelfSym: Uint16Array;
+  exactP1: Uint8Array;
   mcpermPrun: Uint8Array;
   mepermPrun: Uint8Array;
   epermCCombPPrun: Uint8Array;
@@ -1116,6 +1124,122 @@ function buildG1HashTable(): void {
   }
 }
 
+function buildExactP1Table(): void {
+  const sliceConj = new Uint16Array(N_SLICE1 * 16);
+  const sliceFlipMask = new Uint16Array(N_SLICE1 * 16);
+  const tmpC = new Cube();
+  const tmpD = new Cube();
+  for (let sl = 0; sl < N_SLICE1; sl++) {
+    COORD.FRtoBR.set(tmpC, sl * 24);
+    let e = 0;
+    for (let i = 0; i < 12; i++) if (tmpC.ep[i] === -1) tmpC.ep[i] = e++;
+    tmpC.eo.fill(0);
+    for (let s = 0; s < 16; s++) {
+      conjCubeCubie(tmpC, s, tmpD);
+      sliceConj[sl * 16 + s] = (COORD.FRtoBR.get(tmpD) / 24) | 0;
+      sliceFlipMask[sl * 16 + s] = COORD.flip.get(tmpD);
+    }
+  }
+
+  T.flipSliceToSym = new Int32Array(N_FLIPSLICE).fill(-1);
+  T.flipSliceSymToRaw = new Int32Array(N_FLIPSLICE_SYM);
+  T.flipSliceSelfSym = new Uint16Array(N_FLIPSLICE_SYM);
+
+  let clsCount = 0;
+  for (let fs = 0; fs < N_FLIPSLICE; fs++) {
+    if (T.flipSliceToSym[fs] !== -1) continue;
+    const flip = (fs / N_SLICE1) | 0;
+    const sl = fs % N_SLICE1;
+    const cls = clsCount++;
+    T.flipSliceSymToRaw[cls] = fs;
+    let mask = 0;
+    for (let s = 0; s < 16; s++) {
+      const nf = T.flipConj[flip * 16 + s] ^ sliceFlipMask[sl * 16 + s];
+      const nsl = sliceConj[sl * 16 + s];
+      const nfs = nf * N_SLICE1 + nsl;
+      if (nfs === fs) mask |= 1 << s;
+      if (T.flipSliceToSym[nfs] === -1) T.flipSliceToSym[nfs] = (cls << 4) | symInv[s];
+    }
+    T.flipSliceSelfSym[cls] = mask;
+  }
+  if (clsCount !== N_FLIPSLICE_SYM) throw new Error('FlipSliceSym count mismatch: ' + clsCount);
+
+  const totalStates = N_FLIPSLICE_SYM * N_TWIST;
+  T.exactP1 = new Uint8Array(Math.ceil(totalStates / 2)).fill((EXACT_P1_UNKNOWN << 4) | EXACT_P1_UNKNOWN);
+
+  const setNibble = (p: number, val: number): void => {
+    const idx = p >> 1;
+    if ((p & 1) === 0) T.exactP1[idx] = (T.exactP1[idx] & 0xf0) | val;
+    else T.exactP1[idx] = (T.exactP1[idx] & 0x0f) | (val << 4);
+  };
+  const getNibble = (p: number): number => {
+    const b = T.exactP1[p >> 1];
+    return (p & 1) === 0 ? b & 0x0f : b >> 4;
+  };
+
+  // BFS expanding depths 0..EXACT_P1_EXPAND (marking 0..EXACT_P1_EXPAND+1)
+  const qMax = 4_500_000;
+  let q = new Int32Array(qMax);
+  let qHead = 0;
+  let qTail = 0;
+  setNibble(0, 0);
+  q[qTail++] = 0;
+
+  let currentDepth = 0;
+  let depthEnd = 1;
+
+  while (qHead < qTail && currentDepth <= EXACT_P1_EXPAND) {
+    const nextDepth = currentDepth + 1;
+    const pushChildren = nextDepth <= EXACT_P1_EXPAND;
+    while (qHead < depthEnd) {
+      const state = q[qHead++];
+      const fsCls = (state / N_TWIST) | 0;
+      const tw = state % N_TWIST;
+      const fsRaw = T.flipSliceSymToRaw[fsCls];
+      const fl = (fsRaw / N_SLICE1) | 0;
+      const sl = fsRaw % N_SLICE1;
+
+      for (let m = 0; m < 18; m++) {
+        const nfl = T.flip[fl * 18 + m];
+        const nsl = T.sliceMove[sl * 18 + m];
+        const ntw = T.twist[tw * 18 + m];
+        const fsInfo = T.flipSliceToSym[nfl * N_SLICE1 + nsl];
+        const nCls = fsInfo >> 4;
+        const sym = fsInfo & 15;
+        const twCanon = T.twistConj[ntw * 16 + sym];
+        const ss = T.flipSliceSelfSym[nCls];
+        const base = nCls * N_TWIST;
+        if (ss === 1) {
+          const np = base + twCanon;
+          if (getNibble(np) === EXACT_P1_UNKNOWN) {
+            setNibble(np, nextDepth);
+            if (pushChildren) {
+              if (qTail >= qMax) throw new Error('exactP1 BFS queue overflow');
+              q[qTail++] = np;
+            }
+          }
+        } else {
+          for (let s = 0; s < 16; s++) {
+            if (((ss >> s) & 1) === 0) continue;
+            const np = base + T.twistConj[twCanon * 16 + s];
+            if (getNibble(np) === EXACT_P1_UNKNOWN) {
+              setNibble(np, nextDepth);
+              if (pushChildren) {
+                if (qTail >= qMax) throw new Error('exactP1 BFS queue overflow');
+                q[qTail++] = np;
+              }
+            }
+          }
+        }
+      }
+    }
+    currentDepth = nextDepth;
+    depthEnd = qTail;
+  }
+  q = new Int32Array(0);
+  void q;
+}
+
 export function initTables(): void {
   if (T.ready) return;
 
@@ -1344,16 +1468,25 @@ export function initTables(): void {
   );
 
   buildG1HashTable();
+  buildExactP1Table();
   T.ready = true;
 }
 
 export function dist1(flip: number, twist: number, slice: number): number {
+  const fsInfo = T.flipSliceToSym[flip * N_SLICE1 + slice];
+  const p = (fsInfo >> 4) * N_TWIST + T.twistConj[(twist << 4) | (fsInfo & 15)];
+  const b = T.exactP1[p >> 1];
+  const ex = (p & 1) === 0 ? b & 0x0f : b >> 4;
+  if (ex < EXACT_P1_UNKNOWN) return ex;
   const a = T.sliceFlip[N_SLICE1 * flip + slice];
-  const b = T.sliceTwist[N_SLICE1 * twist + slice];
+  const c = T.sliceTwist[N_SLICE1 * twist + slice];
   const ts = T.twistToSym[twist];
-  const c = T.twistFlipPrun[((ts >> 4) << 11) | T.flipConj[(flip << 4) | (ts & 15)]];
-  const ab = a > b ? a : b;
-  return ab > c ? ab : c;
+  const d = T.twistFlipPrun[((ts >> 4) << 11) | T.flipConj[(flip << 4) | (ts & 15)]];
+  let mx = ex;
+  if (a > mx) mx = a;
+  if (c > mx) mx = c;
+  if (d > mx) mx = d;
+  return mx;
 }
 
 export function dist2(cperm: number, eperm: number, mperm: number, parity: number): number {
