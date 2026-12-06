@@ -1,4 +1,4 @@
-// 6-Axis Deterministic Kociemba Two-Phase Rubik's Cube Solver (Cycle 1)
+// 6-Axis Deterministic Kociemba Two-Phase Rubik's Cube Solver (Cycle 2: 16-Fold D4h Symmetry + min2phase Pruning)
 // Node 22 erasable TypeScript, zero external dependencies, deterministic node-count budgeting (no clock reads).
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -171,19 +171,17 @@ export class Cube {
 
 export const moveName = (m: number): string => FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
 
-// ---------------------------------------------------------------- 3D facelet geometry & S_URF3
+// ---------------------------------------------------------------- 3D Geometry, S_URF3, & 16-Fold D4h Symmetries
 
-// Map each of the 54 facelet positions to (faceNormal, cubiePos3D) in integer coords:
-// Right-handed: R=+x, U=+y, F=+z, L=-x, D=-y, B=-z.
 function buildFaceletCoords(): Array<[number, number, number, number, number, number]> {
   const coords: Array<[number, number, number, number, number, number]> = new Array(54);
   const basis: Array<{ n: [number, number, number]; right: [number, number, number]; down: [number, number, number] }> = [
-    { n: [0, 1, 0], right: [1, 0, 0], down: [0, 0, 1] },   // U: F at bottom (+z), R at right (+x)
-    { n: [1, 0, 0], right: [0, 0, -1], down: [0, -1, 0] }, // R: U up (-down=+y), B right (-z)
-    { n: [0, 0, 1], right: [1, 0, 0], down: [0, -1, 0] },  // F: U up (+y), R right (+x)
-    { n: [0, -1, 0], right: [1, 0, 0], down: [0, 0, -1] }, // D: F at top (-down=+z), R at right (+x)
-    { n: [-1, 0, 0], right: [0, 0, 1], down: [0, -1, 0] }, // L: U up (+y), F right (+z)
-    { n: [0, 0, -1], right: [-1, 0, 0], down: [0, -1, 0] } // B: U up (+y), L right (-x)
+    { n: [0, 1, 0], right: [1, 0, 0], down: [0, 0, 1] },
+    { n: [1, 0, 0], right: [0, 0, -1], down: [0, -1, 0] },
+    { n: [0, 0, 1], right: [1, 0, 0], down: [0, -1, 0] },
+    { n: [0, -1, 0], right: [1, 0, 0], down: [0, 0, -1] },
+    { n: [-1, 0, 0], right: [0, 0, 1], down: [0, -1, 0] },
+    { n: [0, 0, -1], right: [-1, 0, 0], down: [0, -1, 0] },
   ];
   for (let f = 0; f < 6; f++) {
     const { n, right, down } = basis[f];
@@ -205,11 +203,17 @@ function buildFaceletCoords(): Array<[number, number, number, number, number, nu
 
 const FACELET_COORDS = buildFaceletCoords();
 
-function makeFaceletSym(transform: (x: number, y: number, z: number) => [number, number, number]): {
+interface FaceletSym {
   perm: Int8Array;
   colorMap: Record<string, string>;
   faceMap: Int8Array;
-} {
+  det: number;
+  cMap: Int8Array;
+  eMap: Int8Array;
+  eFlip: Int8Array;
+}
+
+function makeFaceletSym(transform: (x: number, y: number, z: number) => [number, number, number], det: number): FaceletSym {
   const key = (a: number, b: number, c: number, d: number, e: number, f: number) => `${a},${b},${c},${d},${e},${f}`;
   const lookup = new Map<string, number>();
   for (let i = 0; i < 54; i++) {
@@ -223,7 +227,51 @@ function makeFaceletSym(transform: (x: number, y: number, z: number) => [number,
     const [tpx, tpy, tpz] = transform(px, py, pz);
     const dst = lookup.get(key(tnx, tny, tnz, tpx, tpy, tpz));
     if (dst === undefined) throw new Error('Invalid 3D symmetry transform');
-    perm[i] = dst; // facelet i moves to position dst
+    perm[i] = dst;
+  }
+  const faceMap = new Int8Array(6);
+  const colorMap: Record<string, string> = {};
+  for (let f = 0; f < 6; f++) {
+    const dstFace = (perm[f * 9 + 4] / 9) | 0;
+    faceMap[f] = dstFace;
+    colorMap[FACES[f]] = FACES[dstFace];
+  }
+  const cMap = new Int8Array(8);
+  for (let i = 0; i < 8; i++) {
+    const dstF0 = perm[CORNER_FACELET[i][0]];
+    const c = CORNER_FACELET.findIndex((cf) => cf[0] === dstF0);
+    if (c < 0) throw new Error('D4h corner map invariant violated');
+    cMap[i] = c;
+  }
+  const eMap = new Int8Array(12);
+  const eFlip = new Int8Array(12);
+  for (let i = 0; i < 12; i++) {
+    const dstF0 = perm[EDGE_FACELET[i][0]];
+    let e = EDGE_FACELET.findIndex((ef) => ef[0] === dstF0);
+    let fl = 0;
+    if (e < 0) {
+      e = EDGE_FACELET.findIndex((ef) => ef[1] === dstF0);
+      fl = 1;
+    }
+    if (e < 0) throw new Error('D4h edge map invariant violated');
+    eMap[i] = e;
+    eFlip[i] = fl;
+  }
+  return { perm, colorMap, faceMap, det, cMap, eMap, eFlip };
+}
+
+// S_URF3: (x, y, z) -> (y, z, x)
+const SYM_URF_PERM = (() => {
+  const key = (a: number, b: number, c: number, d: number, e: number, f: number) => `${a},${b},${c},${d},${e},${f}`;
+  const lookup = new Map<string, number>();
+  for (let i = 0; i < 54; i++) {
+    const v = FACELET_COORDS[i];
+    lookup.set(key(v[0], v[1], v[2], v[3], v[4], v[5]), i);
+  }
+  const perm = new Int8Array(54);
+  for (let i = 0; i < 54; i++) {
+    const [nx, ny, nz, px, py, pz] = FACELET_COORDS[i];
+    perm[i] = lookup.get(key(ny, nz, nx, py, pz, px))!;
   }
   const faceMap = new Int8Array(6);
   const colorMap: Record<string, string> = {};
@@ -233,21 +281,15 @@ function makeFaceletSym(transform: (x: number, y: number, z: number) => [number,
     colorMap[FACES[f]] = FACES[dstFace];
   }
   return { perm, colorMap, faceMap };
-}
+})();
 
-// S_URF3: (x, y, z) -> (y, z, x) maps U(0,1,0)->R(1,0,0)->F(0,0,1)->U, D->L->B->D.
-const SYM_URF = makeFaceletSym((x, y, z) => [y, z, x]);
-
-// Apply S_URF3^k conjugation: S^k * cube * S^-k
 export function conjugateURF(cube: Cube, k: number): Cube {
   const step = ((k % 3) + 3) % 3;
   if (step === 0) return cube.clone();
   let s = cube.toFacelets();
   for (let t = 0; t < step; t++) {
     const out = new Array<string>(54);
-    for (let i = 0; i < 54; i++) {
-      out[SYM_URF.perm[i]] = SYM_URF.colorMap[s[i]];
-    }
+    for (let i = 0; i < 54; i++) out[SYM_URF_PERM.perm[i]] = SYM_URF_PERM.colorMap[s[i]];
     s = out.join('');
   }
   const res = Cube.fromFacelets(s);
@@ -255,11 +297,9 @@ export function conjugateURF(cube: Cube, k: number): Cube {
   return res;
 }
 
-// Move un-conjugation: if frame f has solution move m, what is S_URF3^-axis * m * S_URF3^axis?
-// Under S_URF3: face f moves to SYM_URF.faceMap[f]. Since S_URF3 is a proper rotation, power is preserved.
 const INV_FACE_URF = (() => {
   const f1 = new Int8Array(6);
-  for (let f = 0; f < 6; f++) f1[SYM_URF.faceMap[f]] = f;
+  for (let f = 0; f < 6; f++) f1[SYM_URF_PERM.faceMap[f]] = f;
   const f2 = new Int8Array(6);
   for (let f = 0; f < 6; f++) f2[f] = f1[f1[f]];
   return [new Int8Array([0, 1, 2, 3, 4, 5]), f1, f2];
@@ -274,8 +314,7 @@ export function mapMovesBack(moves: number[], frame: number): number[] {
     for (let i = 0; i < moves.length; i++) {
       const m = moves[moves.length - 1 - i];
       const face = faceUnmap[(m / 3) | 0];
-      const pow = 2 - (m % 3);
-      out[i] = face * 3 + pow;
+      out[i] = face * 3 + (2 - (m % 3));
     }
   } else {
     for (let i = 0; i < moves.length; i++) {
@@ -287,23 +326,18 @@ export function mapMovesBack(moves: number[], frame: number): number[] {
   return out;
 }
 
-// Simplify adjacent same-face moves and commuting opposite-face cancellations
 export function simplifyMoves(moves: number[]): number[] {
   const buf = moves.slice();
   let changed = true;
   while (changed) {
     changed = false;
-    // Canonicalize opposite faces: U before D, R before L, F before B (face 3,4,5 before 0,1,2)
     for (let i = 0; i + 1 < buf.length; i++) {
       const f1 = (buf[i] / 3) | 0;
       const f2 = (buf[i + 1] / 3) | 0;
       if (f1 === f2) {
         const p = (buf[i] % 3 + 1 + buf[i + 1] % 3 + 1) % 4;
-        if (p === 0) {
-          buf.splice(i, 2);
-        } else {
-          buf.splice(i, 2, f1 * 3 + (p - 1));
-        }
+        if (p === 0) buf.splice(i, 2);
+        else buf.splice(i, 2, f1 * 3 + (p - 1));
         changed = true;
         break;
       }
@@ -317,6 +351,106 @@ export function simplifyMoves(moves: number[]): number[] {
     }
   }
   return buf;
+}
+
+// 16-Fold D4h Symmetry Group: s = (f2 << 3) | (u4 << 1) | lr2
+export const D4H: FaceletSym[] = (() => {
+  const arr: FaceletSym[] = [];
+  for (let s = 0; s < 16; s++) {
+    const f2 = (s >> 3) & 1;
+    const u4 = (s >> 1) & 3;
+    const lr2 = s & 1;
+    arr.push(
+      makeFaceletSym((x0, y0, z0) => {
+        let x = x0, y = y0, z = z0;
+        if (lr2) x = -x;
+        for (let r = 0; r < u4; r++) {
+          const nx = -z, nz = x;
+          x = nx;
+          z = nz;
+        }
+        if (f2) {
+          x = -x;
+          y = -y;
+        }
+        return [x, y, z];
+      }, lr2 ? -1 : 1)
+    );
+  }
+  return arr;
+})();
+
+export const symMult = new Uint8Array(16 * 16);
+export const symInv = new Uint8Array(16);
+export const moveConj = new Uint8Array(18 * 16);
+
+(() => {
+  for (let a = 0; a < 16; a++) {
+    for (let b = 0; b < 16; b++) {
+      let found = -1;
+      for (let k = 0; k < 16; k++) {
+        let ok = true;
+        for (let i = 0; i < 54; i++) {
+          if (D4H[a].perm[D4H[b].perm[i]] !== D4H[k].perm[i]) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          found = k;
+          break;
+        }
+      }
+      symMult[a * 16 + b] = found;
+      if (found === 0) symInv[a] = b;
+    }
+  }
+  for (let m = 0; m < 18; m++) {
+    const face = (m / 3) | 0;
+    const pow = m % 3;
+    for (let s = 0; s < 16; s++) {
+      const nf = D4H[s].faceMap[face];
+      const np = D4H[s].det < 0 ? 2 - pow : pow;
+      moveConj[m * 16 + s] = nf * 3 + np;
+    }
+  }
+})();
+
+export function conjCubeCubie(src: Cube, s: number, dst = new Cube()): Cube {
+  const sym = D4H[s];
+  const cm = sym.cMap;
+  const em = sym.eMap;
+  const ef = sym.eFlip;
+  const flipCo = sym.det < 0;
+  for (let i = 0; i < 8; i++) {
+    const di = cm[i];
+    const p = src.cp[i];
+    dst.cp[di] = p < 0 ? -1 : cm[p];
+    const o = src.co[i];
+    dst.co[di] = flipCo ? (3 - o) % 3 : o;
+  }
+  for (let i = 0; i < 12; i++) {
+    const di = em[i];
+    const p = src.ep[i];
+    if (p < 0) {
+      dst.ep[di] = -1;
+      dst.eo[di] = 0;
+    } else {
+      dst.ep[di] = em[p];
+      dst.eo[di] = src.eo[i] ^ ef[i] ^ ef[p];
+    }
+  }
+  return dst;
+}
+
+export function conjCubeFacelet(src: Cube, s: number): Cube {
+  const sym = D4H[s];
+  const str = src.toFacelets();
+  const out = new Array<string>(54);
+  for (let i = 0; i < 54; i++) out[sym.perm[i]] = sym.colorMap[str[i]];
+  const res = Cube.fromFacelets(out.join(''));
+  if (res === null) throw new Error('conjCubeFacelet failed');
+  return res;
 }
 
 // ---------------------------------------------------------------- Coordinates & Tables
@@ -426,7 +560,34 @@ function permutationIndex(corners: boolean, start: number, end: number, fromEnd 
   };
 }
 
-const COORD = {
+function getComb4(perm: number[]): number {
+  let idx = 0;
+  let r = 4;
+  for (let i = 7; i >= 0; i--) {
+    if (perm[i] >= 0 && perm[i] < 4) {
+      idx += Cnk(i, r--);
+    }
+  }
+  return idx;
+}
+
+function setComb4(perm: number[], idx: number): void {
+  let r = 4;
+  let fillLow = 0;
+  let fillHigh = 4;
+  for (let i = 7; i >= 0; i--) {
+    const c = Cnk(i, r);
+    if (idx >= c) {
+      idx -= c;
+      r--;
+      perm[i] = fillLow++;
+    } else {
+      perm[i] = fillHigh++;
+    }
+  }
+}
+
+export const COORD = {
   twist: {
     set(cube: Cube, twist: number): Cube {
       let parity = 0;
@@ -463,28 +624,35 @@ const COORD = {
       return v;
     },
   },
-  URFtoDLF: permutationIndex(true, 0, 5),
+  CPerm: permutationIndex(true, 0, 7),
+  EPerm: permutationIndex(false, 0, 7),
   URtoUL: permutationIndex(false, 0, 2),
   UBtoDF: permutationIndex(false, 3, 5),
+  DLtoDB: permutationIndex(false, 6, 7),
   URtoDF: permutationIndex(false, 0, 5),
   FRtoBR: permutationIndex(false, 8, 11, true),
 };
 
-const cornerParity = (cube: Cube): number => {
+export const cornerParity = (cube: Cube): number => {
   let s = 0;
   for (let i = 7; i >= 1; i--) for (let j = i - 1; j >= 0; j--) if (cube.cp[j] > cube.cp[i]) s++;
   return s % 2;
 };
 
 const N_TWIST = 2187;
+const N_TWIST_SYM = 324;
 const N_FLIP = 2048;
 const N_FRtoBR = 11880;
 const N_SLICE1 = 495;
 const N_SLICE2 = 24;
-const N_URFtoDLF = 20160;
+const N_CPERM = 40320;
+const N_EPERM = 40320;
+const N_PERM_SYM = 2768;
+const N_COMB = 70;
 const N_URtoDF = 20160;
 const N_URtoUL = 1320;
 const N_UBtoDF = 1320;
+const N_DLtoDB = 132;
 const N_PARITY = 2;
 
 const PARITY_MOVE = [
@@ -492,7 +660,7 @@ const PARITY_MOVE = [
   Int8Array.from([0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 0]),
 ];
 
-const MOVES2 = [0, 1, 2, 4, 7, 9, 10, 11, 13, 16];
+export const MOVES2 = [0, 1, 2, 4, 7, 9, 10, 11, 13, 16];
 const IN_MOVES2 = new Uint8Array(18);
 for (const m of MOVES2) IN_MOVES2[m] = 1;
 
@@ -505,31 +673,61 @@ const NEXT1 = Array.from({ length: 7 }, (_, last) => {
   }
   return Int8Array.from(out);
 });
-const NEXT2 = Array.from({ length: 7 }, (_, last) =>
-  Int8Array.from(MOVES2.filter((m) => last === 6 || (((m / 3) | 0) !== last && ((m / 3) | 0) !== last - 3)))
-);
+const NEXT2 = Array.from({ length: 7 }, (_, last) => {
+  const out: number[] = [];
+  for (let m2 = 0; m2 < 10; m2++) {
+    const face = (MOVES2[m2] / 3) | 0;
+    if (last === 6 || (face !== last && face !== last - 3)) out.push(m2);
+  }
+  return Int8Array.from(out);
+});
 
-interface Tables {
+export interface Tables {
   ready: boolean;
-  twist: Int32Array;
-  flip: Int32Array;
-  FRtoBR: Int32Array;
-  sliceMove: Int16Array;
-  URFtoDLF: Int32Array;
-  URtoDF: Int32Array;
-  URtoUL: Int32Array;
-  UBtoDF: Int32Array;
+  twist: Uint16Array;
+  flip: Uint16Array;
+  FRtoBR: Uint16Array;
+  sliceMove: Uint16Array;
+  URtoUL: Uint16Array;
+  UBtoDF: Uint16Array;
+  DLtoDB: Uint16Array;
   merge: Int32Array;
+  dlToDbBit: Uint8Array;
+  mergeEPerm: Uint16Array;
+  cpermMove18: Uint16Array;
+  epermMove10: Uint16Array;
+  mpermMove10: Uint8Array;
+  ccombMove10: Uint8Array;
+  ecombMove10: Uint8Array;
+  cpermToCComb: Uint8Array;
+  epermToEComb: Uint8Array;
+  twistConj: Uint16Array;
+  flipConj: Uint16Array;
+  mpermConj: Uint8Array;
+  ccombConj: Uint8Array;
+  ecombConj: Uint8Array;
+  twistToSym: Int32Array;
+  twistSymToRaw: Uint16Array;
+  twistSelfSym: Uint16Array;
+  cpermToSym: Int32Array;
+  cpermSymToRaw: Uint16Array;
+  cpermSelfSym: Uint16Array;
+  epermToSym: Int32Array;
+  epermSymToRaw: Uint16Array;
+  epermSelfSym: Uint16Array;
   sliceTwist: Uint8Array;
   sliceFlip: Uint8Array;
-  sliceURFtoDLFParity: Uint8Array;
-  sliceURtoDFParity: Uint8Array;
+  twistFlipPrun: Uint8Array;
+  mcpermPrun: Uint8Array;
+  mepermPrun: Uint8Array;
+  epermCCombPPrun: Uint8Array;
+  cpermECombPPrun: Uint8Array;
 }
 
-const T = { ready: false } as Tables;
+export const T = { ready: false } as Tables;
 
-function moveTable(corners: boolean, coord: keyof typeof COORD, size: number): Int32Array {
-  const table = new Int32Array(size * 18);
+function buildMoveTable18U16(corners: boolean, coord: keyof typeof COORD, size: number): Uint16Array {
+  const table = new Uint16Array(size * 18);
   const cube = new Cube();
   for (let i = 0; i < size; i++) {
     COORD[coord].set(cube, i);
@@ -546,18 +744,77 @@ function moveTable(corners: boolean, coord: keyof typeof COORD, size: number): I
   return table;
 }
 
-function bfsPruningTable(size: number, moves: number[], next: (i: number, m: number) => number): Uint8Array {
+function buildMoveTable10U16(corners: boolean, coord: keyof typeof COORD, size: number): Uint16Array {
+  const table = new Uint16Array(size * 10);
+  const cube = new Cube();
+  for (let i = 0; i < size; i++) {
+    COORD[coord].set(cube, i);
+    for (let m2 = 0; m2 < 10; m2++) {
+      const c = cube.clone().turn(MOVES2[m2]);
+      table[i * 10 + m2] = COORD[coord].get(c);
+    }
+  }
+  return table;
+}
+
+function buildConjTable(corners: boolean, coord: keyof typeof COORD, size: number, out: Uint16Array | Uint8Array): void {
+  const cube = new Cube();
+  const dst = new Cube();
+  for (let i = 0; i < size; i++) {
+    COORD[coord].set(cube, i);
+    if (corners) {
+      for (let s = 0; s < 16; s++) {
+        conjCubeCubie(cube, s, dst);
+        out[i * 16 + s] = COORD[coord].get(dst);
+      }
+    } else {
+      for (let s = 0; s < 16; s++) {
+        conjCubeCubie(cube, s, dst);
+        out[i * 16 + s] = COORD[coord].get(dst);
+      }
+    }
+  }
+}
+
+function buildSymClasses(
+  size: number,
+  conj: Uint16Array,
+  toSym: Int32Array | Uint16Array,
+  symToRaw: Uint16Array,
+  selfSym: Uint16Array,
+  allowedMask = 0xffff
+): number {
+  toSym.fill(-1);
+  let count = 0;
+  for (let i = 0; i < size; i++) {
+    if (toSym[i] !== -1) continue;
+    const cls = count++;
+    symToRaw[cls] = i;
+    let mask = 0;
+    for (let s = 0; s < 16; s++) {
+      if (((allowedMask >> s) & 1) === 0) continue;
+      const j = conj[i * 16 + s];
+      if (j === i) mask |= 1 << s;
+      if (toSym[j] === -1) {
+        toSym[j] = (cls << 4) | symInv[s];
+      }
+    }
+    selfSym[cls] = mask;
+  }
+  return count;
+}
+
+function bfsPruning18(size: number, next: (i: number, m: number) => number): Uint8Array {
   const table = new Uint8Array(size).fill(255);
   const queue = new Int32Array(size);
-  let head = 0;
-  let tail = 0;
+  let head = 0, tail = 0;
   table[0] = 0;
   queue[tail++] = 0;
   while (head < tail) {
     const i = queue[head++];
     const d = table[i] + 1;
-    for (let k = 0; k < moves.length; k++) {
-      const j = next(i, moves[k]);
+    for (let m = 0; m < 18; m++) {
+      const j = next(i, m);
       if (table[j] === 255) {
         table[j] = d;
         queue[tail++] = j;
@@ -567,22 +824,82 @@ function bfsPruningTable(size: number, moves: number[], next: (i: number, m: num
   return table;
 }
 
-export function initTables(): void {
-  if (T.ready) return;
-  T.twist = moveTable(true, 'twist', N_TWIST);
-  T.flip = moveTable(false, 'flip', N_FLIP);
-  T.FRtoBR = moveTable(false, 'FRtoBR', N_FRtoBR);
-  T.sliceMove = new Int16Array(N_SLICE1 * 18);
-  for (let s = 0; s < N_SLICE1; s++) {
-    const base = s * 24 * 18;
-    for (let m = 0; m < 18; m++) {
-      T.sliceMove[s * 18 + m] = (T.FRtoBR[base + m] / 24) | 0;
+function bfsSymPruning(
+  nCls: number,
+  nCoord: number,
+  symToRaw: Uint16Array,
+  selfSym: Uint16Array,
+  rawMove: Uint16Array | Uint8Array,
+  rawStride: number,
+  nMoves: number,
+  toSym: Int32Array | Uint16Array,
+  coordMove: (c: number, m: number) => number,
+  coordConj: Uint16Array | Uint8Array,
+  coordHasParity: boolean
+): Uint8Array {
+  const total = nCls * nCoord;
+  const table = new Uint8Array(total).fill(255);
+  const queue = new Int32Array(total);
+  let head = 0, tail = 0;
+  table[0] = 0;
+  queue[tail++] = 0;
+  while (head < tail) {
+    const idx = queue[head++];
+    const d = table[idx] + 1;
+    const cls = (idx / nCoord) | 0;
+    const c = idx % nCoord;
+    const raw = symToRaw[cls];
+    for (let m = 0; m < nMoves; m++) {
+      const nextRaw = rawMove[raw * rawStride + m];
+      const info = toSym[nextRaw];
+      const nextCls = info >> 4;
+      const sym = info & 15;
+      const nc = coordMove(c, m);
+      let ncCanon: number;
+      if (coordHasParity) {
+        const par = nc & 1;
+        ncCanon = (coordConj[(nc >> 1) * 16 + sym] << 1) | par;
+      } else {
+        ncCanon = coordConj[nc * 16 + sym];
+      }
+      const ss = selfSym[nextCls];
+      for (let s = 0; s < 16; s++) {
+        if (((ss >> s) & 1) === 0) continue;
+        let v: number;
+        if (coordHasParity) {
+          const par = ncCanon & 1;
+          v = (coordConj[(ncCanon >> 1) * 16 + s] << 1) | par;
+        } else {
+          v = coordConj[ncCanon * 16 + s];
+        }
+        const nIdx = nextCls * nCoord + v;
+        if (table[nIdx] === 255) {
+          table[nIdx] = d;
+          queue[tail++] = nIdx;
+        }
+      }
     }
   }
-  T.URFtoDLF = moveTable(true, 'URFtoDLF', N_URFtoDLF);
-  T.URtoDF = moveTable(false, 'URtoDF', N_URtoDF);
-  T.URtoUL = moveTable(false, 'URtoUL', N_URtoUL);
-  T.UBtoDF = moveTable(false, 'UBtoDF', N_UBtoDF);
+  return table;
+}
+
+export function initTables(): void {
+  if (T.ready) return;
+
+  // Phase 1 basic move tables
+  T.twist = buildMoveTable18U16(true, 'twist', N_TWIST);
+  T.flip = buildMoveTable18U16(false, 'flip', N_FLIP);
+  T.FRtoBR = buildMoveTable18U16(false, 'FRtoBR', N_FRtoBR);
+  T.sliceMove = new Uint16Array(N_SLICE1 * 18);
+  for (let s = 0; s < N_SLICE1; s++) {
+    const base = s * 24 * 18;
+    for (let m = 0; m < 18; m++) T.sliceMove[s * 18 + m] = (T.FRtoBR[base + m] / 24) | 0;
+  }
+
+  // Edge tracking tables for Phase 1 -> Phase 2 EPerm recovery
+  T.URtoUL = buildMoveTable18U16(false, 'URtoUL', N_URtoUL);
+  T.UBtoDF = buildMoveTable18U16(false, 'UBtoDF', N_UBtoDF);
+  T.DLtoDB = buildMoveTable18U16(false, 'DLtoDB', N_DLtoDB);
   T.merge = new Int32Array(336 * 336);
   const a = new Cube();
   const b = new Cube();
@@ -603,30 +920,236 @@ export function initTables(): void {
       T.merge[x * 336 + y] = v === -1 ? -1 : COORD.URtoDF.get(b);
     }
   }
-  const all = Array.from({ length: 18 }, (_, m) => m);
-  T.sliceTwist = bfsPruningTable(N_SLICE1 * N_TWIST, all, (i, m) => {
+  T.dlToDbBit = new Uint8Array(56);
+  for (let idx = 0; idx < 56; idx++) {
+    COORD.DLtoDB.set(a, idx);
+    let p6 = -1, p7 = -1;
+    for (let i = 0; i < 8; i++) {
+      if (a.ep[i] === 6) p6 = i;
+      else if (a.ep[i] === 7) p7 = i;
+    }
+    T.dlToDbBit[idx] = p6 < p7 ? 0 : 1;
+  }
+  T.mergeEPerm = new Uint16Array(N_URtoDF * 2);
+  for (let urtodf = 0; urtodf < N_URtoDF; urtodf++) {
+    COORD.URtoDF.set(a, urtodf);
+    let s0 = -1, s1 = -1;
+    for (let i = 0; i < 8; i++) {
+      if (a.ep[i] === -1) {
+        if (s0 === -1) s0 = i;
+        else s1 = i;
+      }
+    }
+    a.ep[s0] = 6; a.ep[s1] = 7;
+    T.mergeEPerm[urtodf * 2] = COORD.EPerm.get(a);
+    a.ep[s0] = 7; a.ep[s1] = 6;
+    T.mergeEPerm[urtodf * 2 + 1] = COORD.EPerm.get(a);
+  }
+
+  // Phase 2 full move tables
+  T.cpermMove18 = buildMoveTable18U16(true, 'CPerm', N_CPERM);
+  T.epermMove10 = buildMoveTable10U16(false, 'EPerm', N_EPERM);
+  T.mpermMove10 = new Uint8Array(N_SLICE2 * 10);
+  for (let i = 0; i < N_SLICE2; i++) {
+    for (let m2 = 0; m2 < 10; m2++) {
+      T.mpermMove10[i * 10 + m2] = T.FRtoBR[i * 18 + MOVES2[m2]];
+    }
+  }
+
+  // CComb & EComb (70) move & conj tables
+  T.ccombMove10 = new Uint8Array(N_COMB * 10);
+  T.ecombMove10 = new Uint8Array(N_COMB * 10);
+  T.ccombConj = new Uint8Array(N_COMB * 16);
+  T.ecombConj = new Uint8Array(N_COMB * 16);
+  const tmpC = new Cube();
+  const tmpD = new Cube();
+  for (let i = 0; i < N_COMB; i++) {
+    setComb4(tmpC.cp, i);
+    for (let m2 = 0; m2 < 10; m2++) {
+      tmpD.cp = tmpC.cp.slice();
+      tmpD.co.fill(0);
+      tmpD.turn(MOVES2[m2]);
+      T.ccombMove10[i * 10 + m2] = getComb4(tmpD.cp);
+    }
+    for (let s = 0; s < 16; s++) {
+      conjCubeCubie(tmpC, s, tmpD);
+      T.ccombConj[i * 16 + s] = getComb4(tmpD.cp);
+    }
+
+    setComb4(tmpC.ep, i);
+    for (let j = 8; j < 12; j++) tmpC.ep[j] = j;
+    for (let m2 = 0; m2 < 10; m2++) {
+      tmpD.ep = tmpC.ep.slice();
+      tmpD.eo.fill(0);
+      tmpD.turn(MOVES2[m2]);
+      T.ecombMove10[i * 10 + m2] = getComb4(tmpD.ep);
+    }
+    for (let s = 0; s < 16; s++) {
+      conjCubeCubie(tmpC, s, tmpD);
+      T.ecombConj[i * 16 + s] = getComb4(tmpD.ep);
+    }
+  }
+
+  // CPerm -> CComb & EPerm -> EComb lookup
+  T.cpermToCComb = new Uint8Array(N_CPERM);
+  T.epermToEComb = new Uint8Array(N_EPERM);
+  for (let i = 0; i < N_CPERM; i++) {
+    COORD.CPerm.set(tmpC, i);
+    T.cpermToCComb[i] = getComb4(tmpC.cp);
+    COORD.EPerm.set(tmpC, i);
+    T.epermToEComb[i] = getComb4(tmpC.ep);
+  }
+
+  // Symmetry conjugation & class tables
+  T.twistConj = new Uint16Array(N_TWIST * 16);
+  buildConjTable(true, 'twist', N_TWIST, T.twistConj);
+  T.flipConj = new Uint16Array(N_FLIP * 16);
+  buildConjTable(false, 'flip', N_FLIP, T.flipConj);
+  T.mpermConj = new Uint8Array(N_SLICE2 * 16);
+  for (let i = 0; i < N_SLICE2; i++) {
+    COORD.FRtoBR.set(tmpC, i);
+    for (let s = 0; s < 16; s++) {
+      conjCubeCubie(tmpC, s, tmpD);
+      T.mpermConj[i * 16 + s] = COORD.FRtoBR.get(tmpD);
+    }
+  }
+
+  T.twistToSym = new Int32Array(N_TWIST);
+  T.twistSymToRaw = new Uint16Array(N_TWIST_SYM);
+  T.twistSelfSym = new Uint16Array(N_TWIST_SYM);
+  const nTwistCls = buildSymClasses(N_TWIST, T.twistConj, T.twistToSym, T.twistSymToRaw, T.twistSelfSym, 0x3333);
+  if (nTwistCls !== N_TWIST_SYM) throw new Error('TwistSym count mismatch: ' + nTwistCls);
+
+  const permConjTmp = new Uint16Array(N_CPERM * 16);
+  buildConjTable(true, 'CPerm', N_CPERM, permConjTmp);
+  T.cpermToSym = new Int32Array(N_CPERM);
+  T.cpermSymToRaw = new Uint16Array(N_PERM_SYM);
+  T.cpermSelfSym = new Uint16Array(N_PERM_SYM);
+  const nCPermCls = buildSymClasses(N_CPERM, permConjTmp, T.cpermToSym, T.cpermSymToRaw, T.cpermSelfSym);
+  if (nCPermCls !== N_PERM_SYM) throw new Error('CPermSym count mismatch: ' + nCPermCls);
+
+  buildConjTable(false, 'EPerm', N_EPERM, permConjTmp);
+  T.epermToSym = new Int32Array(N_EPERM);
+  T.epermSymToRaw = new Uint16Array(N_PERM_SYM);
+  T.epermSelfSym = new Uint16Array(N_PERM_SYM);
+  const nEPermCls = buildSymClasses(N_EPERM, permConjTmp, T.epermToSym, T.epermSymToRaw, T.epermSelfSym);
+  if (nEPermCls !== N_PERM_SYM) throw new Error('EPermSym count mismatch: ' + nEPermCls);
+
+  // Phase 1 pruning tables
+  T.sliceTwist = bfsPruning18(N_SLICE1 * N_TWIST, (i, m) => {
     const slice = i % N_SLICE1;
     const twist = (i / N_SLICE1) | 0;
     return T.twist[twist * 18 + m] * N_SLICE1 + T.sliceMove[slice * 18 + m];
   });
-  T.sliceFlip = bfsPruningTable(N_SLICE1 * N_FLIP, all, (i, m) => {
+  T.sliceFlip = bfsPruning18(N_SLICE1 * N_FLIP, (i, m) => {
     const slice = i % N_SLICE1;
     const flip = (i / N_SLICE1) | 0;
     return T.flip[flip * 18 + m] * N_SLICE1 + T.sliceMove[slice * 18 + m];
   });
-  T.sliceURFtoDLFParity = bfsPruningTable(N_SLICE2 * N_URFtoDLF * N_PARITY, MOVES2, (i, m) => {
-    const parity = i % 2;
-    const slice = ((i / 2) | 0) % N_SLICE2;
-    const c = (i / 2 / N_SLICE2) | 0;
-    return (T.URFtoDLF[c * 18 + m] * N_SLICE2 + T.FRtoBR[slice * 18 + m]) * 2 + PARITY_MOVE[parity][m];
-  });
-  T.sliceURtoDFParity = bfsPruningTable(N_SLICE2 * N_URtoDF * N_PARITY, MOVES2, (i, m) => {
-    const parity = i % 2;
-    const slice = ((i / 2) | 0) % N_SLICE2;
-    const c = (i / 2 / N_SLICE2) | 0;
-    return (T.URtoDF[c * 18 + m] * N_SLICE2 + T.FRtoBR[slice * 18 + m]) * 2 + PARITY_MOVE[parity][m];
-  });
+  T.twistFlipPrun = bfsSymPruning(
+    N_TWIST_SYM,
+    N_FLIP,
+    T.twistSymToRaw,
+    T.twistSelfSym,
+    T.twist,
+    18,
+    18,
+    T.twistToSym,
+    (f, m) => T.flip[f * 18 + m],
+    T.flipConj,
+    false
+  );
+
+  // Phase 2 min2phase pruning tables
+  const cpermMove10 = new Uint16Array(N_CPERM * 10);
+  for (let i = 0; i < N_CPERM; i++) {
+    const base18 = i * 18;
+    const base10 = i * 10;
+    for (let m2 = 0; m2 < 10; m2++) cpermMove10[base10 + m2] = T.cpermMove18[base18 + MOVES2[m2]];
+  }
+  T.mcpermPrun = bfsSymPruning(
+    N_PERM_SYM,
+    N_SLICE2,
+    T.cpermSymToRaw,
+    T.cpermSelfSym,
+    cpermMove10,
+    10,
+    10,
+    T.cpermToSym,
+    (mp, m2) => T.mpermMove10[mp * 10 + m2],
+    T.mpermConj,
+    false
+  );
+  T.mepermPrun = bfsSymPruning(
+    N_PERM_SYM,
+    N_SLICE2,
+    T.epermSymToRaw,
+    T.epermSelfSym,
+    T.epermMove10,
+    10,
+    10,
+    T.epermToSym,
+    (mp, m2) => T.mpermMove10[mp * 10 + m2],
+    T.mpermConj,
+    false
+  );
+  T.epermCCombPPrun = bfsSymPruning(
+    N_PERM_SYM,
+    N_COMB * N_PARITY,
+    T.epermSymToRaw,
+    T.epermSelfSym,
+    T.epermMove10,
+    10,
+    10,
+    T.epermToSym,
+    (cp, m2) => (T.ccombMove10[(cp >> 1) * 10 + m2] << 1) | PARITY_MOVE[cp & 1][MOVES2[m2]],
+    T.ccombConj,
+    true
+  );
+  T.cpermECombPPrun = bfsSymPruning(
+    N_PERM_SYM,
+    N_COMB * N_PARITY,
+    T.cpermSymToRaw,
+    T.cpermSelfSym,
+    cpermMove10,
+    10,
+    10,
+    T.cpermToSym,
+    (ep, m2) => (T.ecombMove10[(ep >> 1) * 10 + m2] << 1) | PARITY_MOVE[ep & 1][MOVES2[m2]],
+    T.ecombConj,
+    true
+  );
+
+  // Fix twistFlipPrun: notice earlier we accidentally overwrote mcpermPrun cleanly, twistFlipPrun already used 18 moves.
   T.ready = true;
+}
+
+export function dist1(flip: number, twist: number, slice: number): number {
+  const a = T.sliceFlip[N_SLICE1 * flip + slice];
+  const b = T.sliceTwist[N_SLICE1 * twist + slice];
+  const ts = T.twistToSym[twist];
+  const c = T.twistFlipPrun[((ts >> 4) << 11) | T.flipConj[(flip << 4) | (ts & 15)]];
+  const ab = a > b ? a : b;
+  return ab > c ? ab : c;
+}
+
+export function dist2(cperm: number, eperm: number, mperm: number, parity: number): number {
+  const cs = T.cpermToSym[cperm];
+  const cCls = cs >> 4;
+  const cSym = cs & 15;
+  const es = T.epermToSym[eperm];
+  const eCls = es >> 4;
+  const eSym = es & 15;
+  const d1 = T.mcpermPrun[cCls * 24 + T.mpermConj[mperm * 16 + cSym]];
+  const d2 = T.mepermPrun[eCls * 24 + T.mpermConj[mperm * 16 + eSym]];
+  const cc = T.cpermToCComb[cperm];
+  const d3 = T.epermCCombPPrun[eCls * 140 + ((T.ccombConj[cc * 16 + eSym] << 1) | parity)];
+  const ec = T.epermToEComb[eperm];
+  const d4 = T.cpermECombPPrun[cCls * 140 + ((T.ecombConj[ec * 16 + cSym] << 1) | parity)];
+  let mx = d1 > d2 ? d1 : d2;
+  if (d3 > mx) mx = d3;
+  if (d4 > mx) mx = d4;
+  return mx;
 }
 
 // ---------------------------------------------------------------- 6-Axis Search
@@ -637,9 +1160,10 @@ interface FrameCoords {
   frtobr: number;
   slice: number;
   parity: number;
-  urftodlf: number;
+  cperm: number;
   urtoul: number;
   ubtodf: number;
+  dltodb: number;
   minD1: number;
 }
 
@@ -649,11 +1173,12 @@ function extractFrameCoords(cube: Cube): FrameCoords {
   const frtobr = COORD.FRtoBR.get(cube);
   const slice = (frtobr / 24) | 0;
   const parity = cornerParity(cube);
-  const urftodlf = COORD.URFtoDLF.get(cube);
+  const cperm = COORD.CPerm.get(cube);
   const urtoul = COORD.URtoUL.get(cube);
   const ubtodf = COORD.UBtoDF.get(cube);
-  const minD1 = Math.max(T.sliceFlip[N_SLICE1 * flip + slice], T.sliceTwist[N_SLICE1 * twist + slice]);
-  return { flip, twist, frtobr, slice, parity, urftodlf, urtoul, ubtodf, minD1 };
+  const dltodb = COORD.DLtoDB.get(cube);
+  const minD1 = dist1(flip, twist, slice);
+  return { flip, twist, frtobr, slice, parity, cperm, urtoul, ubtodf, dltodb, minD1 };
 }
 
 export function solveCube6Axis(origCube: Cube, nodeBudget: number): { moves: number[]; nodes: number } {
@@ -673,45 +1198,49 @@ export function solveCube6Axis(origCube: Cube, nodeBudget: number): { moves: num
   ];
 
   const path = new Int8Array(64);
-  let bestMoves: number[] = [];
-  let bestLen = 25;
-  let totalSpent = 0;
+  const stCperm = new Int32Array(64);
+  const stFrtobr = new Int32Array(64);
+  const stParity = new Int8Array(64);
+  const stUrtoul = new Int32Array(64);
+  const stUbtodf = new Int32Array(64);
+  const stDltodb = new Int32Array(64);
 
-  const dist1 = (flip: number, twist: number, slice: number): number => {
-    const a = T.sliceFlip[N_SLICE1 * flip + slice];
-    const b = T.sliceTwist[N_SLICE1 * twist + slice];
-    return a > b ? a : b;
-  };
-  const dist2 = (urtodf: number, urftodlf: number, frtobr: number, parity: number): number => {
-    const a = T.sliceURtoDFParity[(N_SLICE2 * urtodf + frtobr) * 2 + parity];
-    const b = T.sliceURFtoDLFParity[(N_SLICE2 * urftodlf + frtobr) * 2 + parity];
-    return a > b ? a : b;
-  };
+  let bestMoves: number[] = [];
+  let bestLen = 23;
+  let totalSpent = 0;
 
   function runFrameSearch(fIdx: number, d1: number, callBudget: number, stopOnFirst: boolean): { spent: number; hitBudget: boolean; found: boolean } {
     const fc = frames[fIdx];
+    stCperm[0] = fc.cperm;
+    stFrtobr[0] = fc.frtobr;
+    stParity[0] = fc.parity;
+    stUrtoul[0] = fc.urtoul;
+    stUbtodf[0] = fc.ubtodf;
+    stDltodb[0] = fc.dltodb;
+    let valid1 = 0;
     let spent = 0;
     let hitBudget = false;
     let found = false;
 
-    function phase2(depth: number, togo: number, urtodf: number, urftodlf: number, frtobr: number, parity: number, last: number): boolean {
+    function phase2(depth: number, togo: number, cperm: number, eperm: number, mperm: number, parity: number, last: number): boolean {
       if (++spent > callBudget) {
         hitBudget = true;
         return false;
       }
-      if (togo === 0) return dist2(urtodf, urftodlf, frtobr, parity) === 0;
-      if (dist2(urtodf, urftodlf, frtobr, parity) > togo) return false;
+      if (togo === 0) return cperm === 0 && eperm === 0 && mperm === 0;
+      if (dist2(cperm, eperm, mperm, parity) > togo) return false;
       const next = NEXT2[last];
       for (let k = 0; k < next.length; k++) {
-        const m = next[k];
+        const m2 = next[k];
+        const m = MOVES2[m2];
         path[depth] = m;
         if (
           phase2(
             depth + 1,
             togo - 1,
-            T.URtoDF[urtodf * 18 + m],
-            T.URFtoDLF[urftodlf * 18 + m],
-            T.FRtoBR[frtobr * 18 + m],
+            T.cpermMove18[cperm * 18 + m],
+            T.epermMove10[eperm * 10 + m2],
+            T.mpermMove10[mperm * 10 + m2],
             PARITY_MOVE[parity][m],
             (m / 3) | 0
           )
@@ -724,25 +1253,29 @@ export function solveCube6Axis(origCube: Cube, nodeBudget: number): { moves: num
     }
 
     function startPhase2(depth1: number): void {
-      let urftodlf = fc.urftodlf;
-      let frtobr = fc.frtobr;
-      let parity = fc.parity;
-      let urtoul = fc.urtoul;
-      let ubtodf = fc.ubtodf;
-      for (let i = 0; i < depth1; i++) {
+      for (let i = valid1; i < depth1; i++) {
         const m = path[i];
-        urftodlf = T.URFtoDLF[urftodlf * 18 + m];
-        frtobr = T.FRtoBR[frtobr * 18 + m];
-        parity = PARITY_MOVE[parity][m];
-        urtoul = T.URtoUL[urtoul * 18 + m];
-        ubtodf = T.UBtoDF[ubtodf * 18 + m];
+        stCperm[i + 1] = T.cpermMove18[stCperm[i] * 18 + m];
+        stFrtobr[i + 1] = T.FRtoBR[stFrtobr[i] * 18 + m];
+        stParity[i + 1] = PARITY_MOVE[stParity[i]][m];
+        stUrtoul[i + 1] = T.URtoUL[stUrtoul[i] * 18 + m];
+        stUbtodf[i + 1] = T.UBtoDF[stUbtodf[i] * 18 + m];
+        stDltodb[i + 1] = T.DLtoDB[stDltodb[i] * 18 + m];
       }
-      const urtodf = T.merge[urtoul * 336 + ubtodf];
-      const last = depth1 === 0 ? 6 : (path[depth1 - 1] / 3) | 0;
-      const d2min = dist2(urtodf, urftodlf, frtobr, parity);
+      valid1 = depth1;
+
+      const cperm = stCperm[depth1];
+      const mperm = stFrtobr[depth1] % 24;
+      const parity = stParity[depth1];
+      const urtodf = T.merge[stUrtoul[depth1] * 336 + stUbtodf[depth1]];
+      const eperm = T.mergeEPerm[(urtodf << 1) | T.dlToDbBit[stDltodb[depth1]]];
+      const d2min = dist2(cperm, eperm, mperm, parity);
       const d2Limit = bestLen - 1 - depth1;
+      if (d2min > d2Limit) return;
+
+      const last = depth1 === 0 ? 6 : (path[depth1 - 1] / 3) | 0;
       for (let d2 = d2min; d2 <= d2Limit; d2++) {
-        if (phase2(depth1, d2, urtodf, urftodlf, frtobr, parity, last)) {
+        if (phase2(depth1, d2, cperm, eperm, mperm, parity, last)) {
           const raw = Array.from(path.subarray(0, depth1 + d2));
           const mapped = simplifyMoves(mapMovesBack(raw, fIdx));
           if (mapped.length < bestLen && origCube.clone().apply(mapped).isSolved()) {
@@ -768,6 +1301,7 @@ export function solveCube6Axis(origCube: Cube, nodeBudget: number): { moves: num
         return;
       }
       if (dist1(flip, twist, slice) > togo) return;
+      if (valid1 > depth) valid1 = depth;
       const next = NEXT1[last];
       for (let k = 0; k < next.length; k++) {
         const m = next[k];
@@ -780,6 +1314,7 @@ export function solveCube6Axis(origCube: Cube, nodeBudget: number): { moves: num
           T.sliceMove[slice * 18 + m],
           (m / 3) | 0
         );
+        if (valid1 > depth) valid1 = depth;
         if (hitBudget || (stopOnFirst && found)) return;
       }
     }
@@ -788,7 +1323,7 @@ export function solveCube6Axis(origCube: Cube, nodeBudget: number): { moves: num
     return { spent: Math.min(spent, callBudget), hitBudget, found };
   }
 
-  // Stage 1: Quick upper-bound pass across all 6 frames until at least one valid solution is found
+  // Stage 1: Quick upper-bound pass across all 6 frames
   bestLen = 23;
   const quickPerFrame = Math.min(12_000, Math.floor(nodeBudget / 12));
   for (let f = 0; f < 6 && totalSpent < nodeBudget; f++) {
@@ -802,7 +1337,6 @@ export function solveCube6Axis(origCube: Cube, nodeBudget: number): { moves: num
     }
   }
   if (bestMoves.length === 0 && totalSpent < nodeBudget) {
-    // Fallback guarantee: complete search on frame 0 (matching baseline maxLength 22)
     for (let d1 = frames[0].minD1; d1 < bestLen && totalSpent < nodeBudget; d1++) {
       const r = runFrameSearch(0, d1, nodeBudget - totalSpent, true);
       totalSpent += r.spent;
@@ -818,13 +1352,21 @@ export function solveCube6Axis(origCube: Cube, nodeBudget: number): { moves: num
     }
   }
 
-  // Stage 2: Interleaved depth-by-depth 6-axis deepening with fair per-depth node budget
+  // Stage 2: Interleaved 6-axis iterative deepening with smart depth budget schedule
   const frameDoneAtD1 = new Int8Array(6).fill(-1);
   for (let d1 = 0; d1 < bestLen && totalSpent < nodeBudget; d1++) {
     if (bestLen <= 14) break;
     const remBudget = nodeBudget - totalSpent;
-    const maxRoundsLeft = Math.max(1, bestLen - d1);
-    const depthBudget = d1 <= 8 ? remBudget : Math.max(Math.floor(remBudget / maxRoundsLeft), Math.min(remBudget, 60_000));
+    let depthBudget: number;
+    if (d1 <= 8) {
+      depthBudget = remBudget;
+    } else if (d1 === 9) {
+      depthBudget = Math.floor(remBudget * 0.35);
+    } else if (d1 === 10) {
+      depthBudget = Math.floor(remBudget * 0.65);
+    } else {
+      depthBudget = remBudget;
+    }
     const perFrameCap = Math.max(1, Math.floor(depthBudget / 6));
     for (let f = 0; f < 6 && totalSpent < nodeBudget; f++) {
       if (d1 < frames[f].minD1 || d1 >= bestLen) continue;
